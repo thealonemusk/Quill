@@ -244,8 +244,25 @@ def _option_candidates(key: str, desired: str) -> List[str]:
     return out
 
 
-def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str) -> Fill:
+def _section_option_key(kind: str, label: str) -> str:
+    """Map repeating-section dropdowns to their OPTION_FALLBACKS bucket."""
+    low = (label or "").lower()
+    if kind == "education":
+        if "degree" in low or "qualification" in low:
+            return "degree"
+        if any(x in low for x in ("field of study", "major", "discipline", "speciali")):
+            return "major"
+    if kind == "language":
+        if any(x in low for x in ("reading", "speaking", "writing", "comprehension",
+                                  "listening", "overall", "proficiency", "level")):
+            return "language_proficiency"
+    return ""
+
+
+def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str,
+          option_key: str = "") -> Fill:
     """Turn a resolved value into the action this particular widget needs."""
+    opt_key = option_key or key
     if ftype == "checkbox":
         if field.checked:
             return Fill(**base, action="skip", reason="already checked")
@@ -254,7 +271,7 @@ def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str) -
         return Fill(**base, action="checkbox", value="Yes", key=key)
 
     if field.tag == "select" or field.options:
-        choice = pick_option_for_key(field.options, desired, key)
+        choice = pick_option_for_key(field.options, desired, opt_key)
         if not choice:
             return Fill(**base, action="skip", value=desired, options=field.options,
                         confidence="low", reason="no matching option")
@@ -262,7 +279,7 @@ def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str) -
 
     if field.role == "combobox" or field.tag not in {"input", "textarea"}:
         return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
-                    values=_option_candidates(key, desired))
+                    values=_option_candidates(opt_key, desired))
 
     return Fill(**base, action="text", value=desired, key=key)
 
@@ -309,7 +326,8 @@ def _resolve_one(
         desired = section_value(profile, field.section_kind, idx_num, label)
         key = f"{field.section_kind}[{idx_num}]"
         if desired:
-            return _emit(field, base, desired, key, ftype)
+            return _emit(field, base, desired, key, ftype,
+                         option_key=_section_option_key(field.section_kind, label))
         # On entry 1 of a flat form (e.g. standalone "Location" / "Company"),
         # fall through to the flat resolver if the section entry has no value;
         # date/current-job fields stay skipped so an active job's "To" stays blank.

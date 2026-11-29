@@ -2962,6 +2962,177 @@ async def run_workday_skills_hardening() -> None:
         await browser.close()
 
 
+# Workday My Experience page wrapped in a single #root div where Work
+# Experience, Education, Languages, and Websites ALL start collapsed behind
+# `button[data-automation-id="add-button"]` with section aria-labels.
+WORKDAY_MY_EXPERIENCE_COLLAPSED_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div id="root">
+    <div class="sec">
+      <h3>Work Experience</h3>
+      <div id="exp-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Work Experience">Add</button>
+    </div>
+    <div class="sec">
+      <h3>Education</h3>
+      <div id="edu-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Education">Add</button>
+    </div>
+    <div class="sec">
+      <h3>Languages</h3>
+      <div id="lang-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Languages">Add</button>
+    </div>
+    <div class="sec">
+      <h3>Websites</h3>
+      <div id="web-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Websites">Add</button>
+    </div>
+  </div>
+  <div id="menu"></div>
+  <script>
+    var expN = 0, eduN = 0, langN = 0, webN = 0;
+    function wireDropdown(btn, opts) {
+      btn.addEventListener('click', function () {
+        var menu = document.getElementById('menu');
+        menu.innerHTML = '';
+        opts.forEach(function (t) {
+          var o = document.createElement('div');
+          o.setAttribute('role', 'option');
+          o.textContent = t;
+          o.addEventListener('click', function () {
+            btn.textContent = t;
+            menu.innerHTML = '';
+          });
+          menu.appendChild(o);
+        });
+      });
+    }
+    document.querySelector('[aria-label="Add Work Experience"]').addEventListener('click', function () {
+      expN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'workExperience-' + expN);
+      d.innerHTML =
+        '<div data-automation-id="formField-jobTitle"><label>Job Title</label><input class="jt"></div>' +
+        '<div data-automation-id="formField-company"><label>Company</label><input class="co"></div>';
+      document.getElementById('exp-list').appendChild(d);
+    });
+    document.querySelector('[aria-label="Add Education"]').addEventListener('click', function () {
+      eduN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'education-' + eduN);
+      d.innerHTML =
+        '<div data-automation-id="formField-school"><label>School or University</label><input class="sch"></div>' +
+        '<div data-automation-id="formField-degree"><label>Degree</label>' +
+          '<button type="button" aria-haspopup="listbox" class="deg">Select One</button></div>';
+      document.getElementById('edu-list').appendChild(d);
+      wireDropdown(d.querySelector('.deg'), ["High School", "Associate's Degree", "Bachelor's Degree", "Master's Degree"]);
+    });
+    document.querySelector('[aria-label="Add Languages"]').addEventListener('click', function () {
+      langN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'language-' + langN);
+      d.innerHTML =
+        '<div data-automation-id="formField-language"><label>Language</label>' +
+          '<button type="button" aria-haspopup="listbox" class="lang">Select One</button></div>' +
+        '<div data-automation-id="formField-fluent">' +
+          '<input type="checkbox" class="fl" id="fl-' + langN + '"><label for="fl-' + langN + '">I am fluent in this language</label></div>' +
+        '<div data-automation-id="formField-reading"><label>Reading</label>' +
+          '<button type="button" aria-haspopup="listbox" class="rd">Select One</button></div>' +
+        '<div data-automation-id="formField-speaking"><label>Speaking</label>' +
+          '<button type="button" aria-haspopup="listbox" class="sp">Select One</button></div>';
+      document.getElementById('lang-list').appendChild(d);
+      wireDropdown(d.querySelector('.lang'), ['English', 'Hindi', 'German']);
+      wireDropdown(d.querySelector('.rd'), ['Basic', 'Intermediate', 'Full Professional']);
+      wireDropdown(d.querySelector('.sp'), ['Basic', 'Intermediate', 'Full Professional']);
+    });
+    document.querySelector('[aria-label="Add Websites"]').addEventListener('click', function () {
+      webN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'websitePanelSet-' + webN);
+      d.innerHTML = '<div data-automation-id="formField-url"><label>URL</label><input class="url"></div>';
+      document.getElementById('web-list').appendChild(d);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_workday_my_experience_sections() -> None:
+    """Collapsed Work Experience, Education, Languages, Websites expand cleanly and fill via fallbacks."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+    from backend.api.main import app
+    from backend.applier.profile import load_profile
+    from backend.applier.sections import skill_list
+
+    print("\nWorkday My Experience — collapsed sections (Work, Education, Languages, Websites) + skills count")
+    prof = load_profile()
+    skills = skill_list(prof)
+    check("skill_list provides >10 skills from resume", len(skills) > 10, True)
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(WORKDAY_MY_EXPERIENCE_COLLAPSED_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        before = await page.evaluate(
+            "() => ({ fields: window.__TA.scrape().fields.length, hasAdd: window.__TA.hasExpandableSections() })"
+        )
+        check("page starts with 0 scraped inputs", before["fields"], 0)
+        check("hasExpandableSections detects collapsed Add buttons", before["hasAdd"], True)
+
+        first = client.post("/api/autofill/resolve", json={
+            "url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend_R-1/apply",
+            "page_title": "My Experience",
+            "fields": [],
+        }).json()
+        added = await page.evaluate("async (n) => window.__TA.expandSections(n)", first["sections_needed"])
+        check("expanded Work + Education + Language + Websites blocks", added >= 5, True)
+
+        scraped = await page.evaluate("() => window.__TA.scrape().fields")
+        second = client.post("/api/autofill/resolve", json={
+            "url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend_R-1/apply",
+            "page_title": "My Experience",
+            "fields": scraped,
+        }).json()
+
+        dom = await page.evaluate(
+            """async (fills) => {
+                 const S = window.__TA.scrape();
+                 const r = await window.__TA.applyFills(fills, S.elements, null);
+                 return {
+                   companies: [...document.querySelectorAll('.co')].map(i => i.value),
+                   school: document.querySelector('.sch')?.value || '',
+                   degree: document.querySelector('.deg')?.textContent || '',
+                   language: document.querySelector('.lang')?.textContent || '',
+                   fluent: !!document.querySelector('.fl')?.checked,
+                   reading: document.querySelector('.rd')?.textContent || '',
+                   speaking: document.querySelector('.sp')?.textContent || '',
+                   urls: [...document.querySelectorAll('.url')].map(i => i.value),
+                   failed: r.failed.map(f => f.label),
+                 };
+               }""",
+            second["fills"],
+        )
+        check("both employers filled", dom["companies"], ["Paytm", "Denr Financial Services"])
+        check("school filled", "Jalandhar" in dom["school"], True)
+        check("degree matched Bachelor's Degree via fallback", dom["degree"], "Bachelor's Degree")
+        check("language filled", dom["language"], "English")
+        check("language fluent checkbox ticked", dom["fluent"], True)
+        check("reading proficiency matched Full Professional via fallback", dom["reading"], "Full Professional")
+        check("speaking proficiency matched Full Professional via fallback", dom["speaking"], "Full Professional")
+        check("websites include LinkedIn and GitHub", any("linkedin" in u for u in dom["urls"]) and any("github" in u for u in dom["urls"]), True)
+        check("nothing failed", dom["failed"], [])
+        check("no page errors", errors, [])
+        await browser.close()
+
+
 # The harness forms stand in for real postings the scanner found, which are
 # India-located. Their URLs are registered as such jobs in a throwaway
 # database, so "Will you require sponsorship?" resolves exactly as it would on
@@ -3026,14 +3197,24 @@ def install_test_db() -> None:
                 current_company="Paytm",
                 years_experience="2",
                 salary_expectation="2100000",
-                skills="Java, Python, JavaScript, SQL, Docker, Kubernetes, Spring Boot, Node.js, REST APIs, Microservices",
+                skills="Java, Python, SQL, C++, C, TypeScript, Spring Boot, Kafka, AWS, Docker, Kubernetes, MySQL, PostgreSQL, Redis, MongoDB, Microservices, REST API, FastAPI",
                 education=[
                     profile_mod.Education(
                         school="National Institute of Technology, Jalandhar",
-                        degree="B.Tech",
-                        major="Computer Science",
-                        start_year="2020",
-                        end_year="2024",
+                        degree="Bachelor of Technology",
+                        major="Computer Science and Engineering",
+                        start_year="2021",
+                        end_year="2025",
+                    )
+                ],
+                languages=[
+                    profile_mod.Language(
+                        language="English",
+                        fluent=True,
+                        reading="Fluent",
+                        speaking="Fluent",
+                        writing="Fluent",
+                        overall="Fluent",
                     )
                 ],
                 experience=[
@@ -3092,6 +3273,7 @@ async def main() -> None:
     await run_workday_skills_variants()
     await run_workday_dates_hardening()
     await run_workday_skills_hardening()
+    await run_workday_my_experience_sections()
     if "--integration" in sys.argv:
         await run_real_extension_worlds()
         await run_integration()

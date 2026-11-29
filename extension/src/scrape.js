@@ -376,6 +376,9 @@
     [/^workExperience-(\d+)(?:--|$)/i, "experience"],
     [/^work-experience-(\d+)(?:--|$)/i, "experience"],
     [/^education-(\d+)(?:--|$)/i, "education"],
+    [/^language-(\d+)(?:--|$)/i, "language"],
+    [/^languages-(\d+)(?:--|$)/i, "language"],
+    [/^languageSection-(\d+)(?:--|$)/i, "language"],
     [/^websitePanelSet-(\d+)(?:--|$)/i, "website"],
     [/^website-(\d+)(?:--|$)/i, "website"],
     [/^websiteSection-(\d+)(?:--|$)/i, "website"],
@@ -384,6 +387,7 @@
   const SECTION_HEADING_PATTERNS = [
     [/^work\s+experience\s+(\d+)$/i, "experience"],
     [/^education\s+(\d+)$/i, "education"],
+    [/^languages?\s+(\d+)$/i, "language"],
     [/^websites?\s+(\d+)$/i, "website"],
   ];
 
@@ -458,6 +462,9 @@
     [/^(first|last)\s+year\s+attended(\s+year)?$/i, "education"],
     [/^(actual\s+or\s+expected\s+)?graduat\w*(\s+(month|year|date))?$/i, "education"],
     [/^to\s*\(actual\s+or\s+expected\)(\s+(month|year))?$/i, "education"],
+    [/^language$/i, "language"],
+    [/i\s+am\s+fluent|fluent\s+in\s+this\s+language/i, "language"],
+    [/^(reading|speaking|writing|comprehension|listening|overall)(\s+proficiency)?$/i, "language"],
     [/^url$/i, "website"],
     [/^website$/i, "website"],
   ];
@@ -495,6 +502,9 @@
     if (!el || !el.closest) return "";
     if (el.closest('[data-automation-id*="educationSection" i], [data-automation-id*="education-" i]')) {
       return "education";
+    }
+    if (el.closest('[data-automation-id*="languageSection" i], [data-automation-id*="language-" i]')) {
+      return "language";
     }
     if (el.closest('[data-automation-id*="workExperienceSection" i], [data-automation-id*="workExperience-" i]')) {
       return "experience";

@@ -15,10 +15,10 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Tuple
 
-from backend.applier.profile import ApplicantProfile, Education, Experience
+from backend.applier.profile import ApplicantProfile, Education, Experience, Language
 
 # How many entries of each kind the profile can fill.
-KINDS = ("experience", "education", "website")
+KINDS = ("experience", "education", "language", "website")
 
 
 def _norm(text: str) -> str:
@@ -88,6 +88,7 @@ def needed_counts(profile: ApplicantProfile) -> dict:
     return {
         "experience": len([e for e in profile.experience if e.title or e.company]),
         "education": len([e for e in profile.education if e.school or e.degree]),
+        "language": len([l for l in profile.languages if l.language]),
         "website": len(websites),
     }
 
@@ -183,6 +184,23 @@ def _education_value(edu: Education, label: str, gpa: str) -> str:
     return ""
 
 
+def _language_value(lang: Language, label: str) -> str:
+    n = _norm(label)
+    if any(x in n for x in ("fluent", "i am fluent", "native speaker")):
+        return "Yes" if lang.fluent else "No"
+    if _has_word(n, "reading", "read"):
+        return lang.reading or lang.overall
+    if _has_word(n, "speaking", "speak", "oral"):
+        return lang.speaking or lang.overall
+    if _has_word(n, "writing", "write"):
+        return lang.writing or lang.overall
+    if any(x in n for x in ("comprehension", "listening", "overall", "proficiency", "level")):
+        return lang.overall or lang.speaking
+    if "language" in n:
+        return lang.language
+    return ""
+
+
 def section_value(
     profile: ApplicantProfile,
     kind: str,
@@ -207,13 +225,19 @@ def section_value(
         gpa = str(answers.get("gpa") or answers.get("cgpa") or "")
         return _education_value(usable[index - 1], label, gpa)
 
+    if kind == "language":
+        usable = [l for l in profile.languages if l.language]
+        if index > len(usable):
+            return ""
+        return _language_value(usable[index - 1], label)
+
     if kind == "website":
         return _website_value(profile, label, index)
 
     return ""
 
 
-def skill_list(profile: ApplicantProfile, limit: int = 10) -> List[str]:
+def skill_list(profile: ApplicantProfile, limit: int = 18) -> List[str]:
     """
     Individual skills for a multi-select widget.
 

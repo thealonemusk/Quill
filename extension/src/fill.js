@@ -1446,23 +1446,33 @@
   };
 
   // Repeating sections start collapsed behind an Add button. Each kind is
-  // matched by its Workday container id first, then by the section heading, so
-  // a portal that does not use those ids still works.
+  // matched by its Workday container id first, then by explicit aria-label,
+  // then by the tightest container holding its heading, so a portal that does
+  // not use standard container ids still expands each section cleanly.
   const SECTION_SPECS = {
     experience: {
       entry: '[data-automation-id^="workExperience-"], [data-automation-id^="work-experience-"]',
       section: '[data-automation-id="workExperienceSection"], [data-automation-id*="workExperience"]',
       heading: /work experience|employment/i,
+      ariaAdd: /\badd(\s+another)?\s+(work\s+experience|employment)\b/i,
     },
     education: {
       entry: '[data-automation-id^="education-"]',
       section: '[data-automation-id="educationSection"], [data-automation-id*="education"]',
       heading: /education|qualification/i,
+      ariaAdd: /\badd(\s+another)?\s+education\b/i,
+    },
+    language: {
+      entry: '[data-automation-id^="language-"], [data-automation-id^="languages-"], [data-automation-id^="languageSection-"]',
+      section: '[data-automation-id="languageSection"], [data-automation-id*="languageSection"], [data-automation-id*="languagesSection"]',
+      heading: /^languages?$/i,
+      ariaAdd: /\badd(\s+another)?\s+languages?\b/i,
     },
     website: {
       entry: '[data-automation-id^="websitePanelSet-"], [data-automation-id^="website-"]',
       section: '[data-automation-id="websiteSection"], [data-automation-id*="website"]',
       heading: /websites?|social|links?/i,
+      ariaAdd: /\badd(\s+another)?\s+websites?\b/i,
     },
   };
 
@@ -1471,8 +1481,13 @@
   const ENTRY_ANCHORS = {
     experience: /^(job\s*title|company|employer)$/i,
     education: /^(school(\s+or\s+university)?|university|institution)$/i,
+    language: /^language$/i,
     website: /^(url|website)$/i,
   };
+
+  const ADD_BTN_SELECTOR =
+    'button, [role="button"], a[role="button"], [data-automation-id="Add"],' +
+    ' [data-automation-id="Add Another"], [data-automation-id="add-button"]';
 
   function anchorCount(kind) {
     const pattern = ENTRY_ANCHORS[kind];
@@ -1502,12 +1517,24 @@
     return anchorCount(kind);
   }
 
-  /** The Add / Add Another button that belongs to this section. */
   /** The accessible name of a control, however the page chose to provide it. */
   function buttonName(el) {
     const aria = el.getAttribute("aria-label") || "";
     const auto = el.getAttribute("data-automation-id") || "";
     return norm([el.innerText, aria, auto].filter(Boolean).join(" "));
+  }
+
+  function isAddControl(b) {
+    const text = norm(b.innerText || "");
+    const aria = norm(b.getAttribute("aria-label") || "");
+    const auto = norm(b.getAttribute("data-automation-id") || "");
+    return (
+      /^add( another)?$/.test(text) ||
+      /(^| )add( another)?( |$)/.test(aria) ||
+      auto === "add" ||
+      auto === "add another" ||
+      auto === "add-button"
+    );
   }
 
   function sectionContainer(spec) {
@@ -1520,28 +1547,51 @@
       // Outermost wins, so the section is not confused with a panel inside it.
       return candidates.reduce((a, b) => (a.contains(b) ? a : b));
     }
-    return (
-      Array.from(document.querySelectorAll("section, div, fieldset")).find((node) => {
-        const head = node.querySelector("h2, h3, h4, legend, [role='heading']");
-        return head && spec.heading.test(head.innerText || "");
-      }) || null
-    );
+    // Heading fallback: pick the SMALLEST container that holds this section's
+    // heading AND an Add button (never an outer page wrapper like #root that
+    // contains every section's heading and would click Work Experience's Add
+    // button when looking for Education or Languages).
+    const heads = Array.from(
+      document.querySelectorAll("h2, h3, h4, legend, [role='heading']")
+    ).filter((h) => isVisible(h) && spec.heading.test(norm(h.innerText || "")));
+    for (const head of heads) {
+      let node = head.parentElement;
+      for (let depth = 0; depth < 6 && node && node !== document.body; depth += 1) {
+        const hasBtn = Array.from(node.querySelectorAll(ADD_BTN_SELECTOR))
+          .some((b) => isVisible(b) && isAddControl(b));
+        if (hasBtn) return node;
+        node = node.parentElement;
+      }
+    }
+    return null;
   }
 
   function addButtonFor(spec) {
-    const scope = sectionContainer(spec) || document;
-    const buttons = Array.from(
-      scope.querySelectorAll(
-        'button, [role="button"], a[role="button"], [data-automation-id="Add"]'
-      )
-    ).filter(isVisible);
+    // Workday's real Add buttons name their own section in aria-label
+    // ("Add Work Experience", "Add Education", "Add Languages", "Add Websites").
+    if (spec.ariaAdd) {
+      const explicit = Array.from(document.querySelectorAll(ADD_BTN_SELECTOR)).find(
+        (b) => isVisible(b) && spec.ariaAdd.test(norm(b.getAttribute("aria-label") || ""))
+      );
+      if (explicit) return explicit;
+    }
+    const scope = sectionContainer(spec);
+    if (!scope) return null;
+    const buttons = Array.from(scope.querySelectorAll(ADD_BTN_SELECTOR)).filter(isVisible);
     // Exact match first, so "Add Another" wins over an unrelated "Add to list".
     return (
+      buttons.find((b) => /^add( another)?$/.test(norm(b.innerText || ""))) ||
       buttons.find((b) => /^add( another)?$/.test(buttonName(b))) ||
+      buttons.find((b) => isAddControl(b)) ||
       buttons.find((b) => /(^| )add( |$)/.test(buttonName(b))) ||
       null
     );
   }
+
+  /** True if the page currently shows an Add button for any repeating section. */
+  TA.hasExpandableSections = function hasExpandableSections() {
+    return Object.values(SECTION_SPECS).some((spec) => !!addButtonFor(spec));
+  };
 
   /**
    * Open as many entries as the profile can fill. Returns how many were added,
@@ -1558,9 +1608,14 @@
         guard += 1;
         const button = addButtonFor(spec);
         if (!button) break;
+        try {
+          button.scrollIntoView({ block: "center" });
+        } catch (e) { /* ignore scroll errors */ }
         button.click();
         added += 1;
-        await sleep(700);
+        // Poll until Workday mounts the new entry instead of guessing a fixed
+        // 700ms sleep — handles both fast (200ms) and slow (1500ms) tenants.
+        await waitFor(() => countEntries(spec, kind) > have, 1800);
         const now = countEntries(spec, kind);
         // Stop only if the click genuinely opened nothing — measured against
         // the count before the click, not against the loop index.
@@ -1568,7 +1623,7 @@
         have = now;
       }
     }
-    if (added) await sleep(600);
+    if (added) await sleep(400);
     return added;
   };
 

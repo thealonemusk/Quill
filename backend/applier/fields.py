@@ -63,6 +63,19 @@ YES_TRUE = {"yes", "true", "y", "1"}
 # "no matching option" is a required field left blank at submit time.
 OPTION_FALLBACKS: Dict[str, Tuple[str, ...]] = {
     "phone_device_type": ("Mobile", "Cell", "Cell Phone", "Mobile Phone", "Phone", "Main", "Home"),
+    "degree": (
+        "B.Tech", "Bachelor of Technology", "Bachelor's Degree", "Bachelors",
+        "Bachelor of Engineering", "Bachelor of Science", "B.S.", "Undergraduate",
+    ),
+    "major": (
+        "Computer Science and Engineering", "Computer Science",
+        "Computer Engineering", "Software Engineering", "Information Technology",
+    ),
+    "language_proficiency": (
+        "Fluent", "Native or Bilingual", "Native", "Full Professional",
+        "Professional", "Advanced", "Proficient", "5 - Fluent", "4 - Advanced",
+        "C2", "C1",
+    ),
 }
 
 # British spellings are not a variant we can skip: half of the Workday tenants

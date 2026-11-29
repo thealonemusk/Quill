@@ -112,7 +112,9 @@
     if (stage.stage !== "form") {
       return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
     }
-    if (!fields.length) return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
+    if (!fields.length && (root || !TA.hasExpandableSections || !TA.hasExpandableSections())) {
+      return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
+    }
 
     TA.injectStyles();
 
@@ -125,8 +127,8 @@
       };
     }
 
-    // Workday's My Experience step hides Work Experience, Education and
-    // Websites behind Add buttons — there is nothing to fill until they are
+    // Workday's My Experience step hides Work Experience, Education, Languages
+    // and Websites behind Add buttons — there is nothing to fill until they are
     // opened. Open as many entries as the profile can fill, then look again.
     const added = root ? 0 : await TA.expandSections(resolved.data.sections_needed);
     if (added) {
@@ -136,6 +138,7 @@
       const again = await resolveFields(fields, opts);
       if (again.ok) resolved = again;
     }
+    if (!fields.length) return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
 
     const data = resolved.data;
     state.lastResolve = data;

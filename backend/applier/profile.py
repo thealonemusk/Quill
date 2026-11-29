@@ -57,6 +57,16 @@ class Experience:
 
 
 @dataclass
+class Language:
+    language: str = ""
+    fluent: bool = True
+    reading: str = "Fluent"
+    speaking: str = "Fluent"
+    writing: str = "Fluent"
+    overall: str = "Fluent"
+
+
+@dataclass
 class ApplicantProfile:
     first_name: str = ""
     last_name: str = ""
@@ -90,6 +100,7 @@ class ApplicantProfile:
     how_heard: str = "Company website"
     education: List[Education] = field(default_factory=list)
     experience: List[Experience] = field(default_factory=list)
+    languages: List[Language] = field(default_factory=list)
     skills: str = "Python, JavaScript, TypeScript, SQL, React, FastAPI, Git"
     cover_letter_template: str = (
         "Dear Hiring Team,\n\n"
@@ -215,6 +226,24 @@ def _parse_experience(raw: Any) -> List[Experience]:
     return items
 
 
+def _parse_languages(raw: Any) -> List[Language]:
+    items = []
+    if not isinstance(raw, list):
+        return items
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        items.append(Language(
+            language=str(row.get("language", "")),
+            fluent=bool(row.get("fluent", True)),
+            reading=str(row.get("reading", "Fluent")),
+            speaking=str(row.get("speaking", "Fluent")),
+            writing=str(row.get("writing", "Fluent")),
+            overall=str(row.get("overall", "Fluent")),
+        ))
+    return items
+
+
 def _defaults_from_settings() -> Dict[str, Any]:
     full = (settings.user_full_name or "").strip()
     parts = full.split()
@@ -258,6 +287,8 @@ def load_profile() -> ApplicantProfile:
                     data["education"] = saved["education"]
                 if saved.get("experience"):
                     data["experience"] = saved["experience"]
+                if saved.get("languages"):
+                    data["languages"] = saved["languages"]
                 for key in ("address_line1", "address_line2", "state", "postal_code",
                             "salary_expectation", "notice_period", "earliest_start",
                             "cover_letter_template", "skills", "resume_path"):
@@ -271,6 +302,7 @@ def load_profile() -> ApplicantProfile:
 
     education = _parse_education(data.pop("education", []))
     experience = _parse_experience(data.pop("experience", []))
+    languages = _parse_languages(data.pop("languages", []))
     allowed = {f.name for f in fields(ApplicantProfile)}
     clean = {k: v for k, v in data.items() if k in allowed}
     if "years_experience" in clean:
@@ -280,6 +312,7 @@ def load_profile() -> ApplicantProfile:
     profile = ApplicantProfile(**clean)
     profile.education = education
     profile.experience = experience
+    profile.languages = languages
     profile.split_name()
     return profile
 
