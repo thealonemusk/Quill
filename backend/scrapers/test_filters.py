@@ -318,7 +318,6 @@ def test_india_companies() -> None:
 def test_titles() -> None:
     section("2. Titles: entry-level roles pass")
     for title in (
-        "Software Engineer, University Graduate, 2026",
         "Software Engineer - 2026 New Grad",
         "Software Engineer, 5G RAN",
         "Software Engineer, 3D Graphics",
@@ -341,6 +340,11 @@ def test_titles() -> None:
         "Team Leader - Backend", "Head of Engineering", "Engineering Manager",
         "VP Engineering", "Vice President, Technology", "Solutions Architect",
         "Software Engineering Intern",
+        "Software Engineer, PhD",
+        "PhD Research Engineer",
+        "Machine Learning Engineer, Ph.D.",
+        "Software Engineer, University Graduate, 2026",
+        "University Recruiter",
     ):
         check(f"{title!r} rejected", _title_ok(title), False)
     ok, reason = is_job_experience_valid(

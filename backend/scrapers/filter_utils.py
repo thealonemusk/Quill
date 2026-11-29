@@ -18,12 +18,14 @@ EXCLUDED_TITLE_KEYWORDS = [
     "l2", "l3", "l4", "l5",
     "expert", "vp", "vice president", "chief", "tech lead", "team lead",
     "consultant", "specialist", "advanced software", "advanced engineer",
-    "advanced developer",
+    "advanced developer", "phd", "university",
 ]
 
 EXCLUDED_TITLE_REGEXES = [
     r'\b(?:ii|iii|iv|v)(?:new)?\b',
     r'\bl[2-7]\b',
+    # "Ph.D." is the same title marker as "PhD"; the dots keep the word check off it.
+    r'(?<![a-z0-9])ph\.?\s*d\.?(?![a-z0-9])',
     # A standalone level number: "Engineer 2", "SDE - 3". The digit must end the
     # token — without `(?![\d.a-z-])` this read " 2026" in "2026 New Grad", "5G"
     # and "3D" as levels, and "4-9 years" as Engineer 4.
@@ -35,7 +37,7 @@ MAX_JD_EXPERIENCE_YEARS = 2.0
 INTERN_PATTERN = re.compile(r'\bintern(?:s|ship)?\b', re.IGNORECASE)
 
 ENTRY_TITLE_SIGNALS = [
-    "new grad", "new-grad", "university", "graduate", "fresher", "entry level",
+    "new grad", "new-grad", "graduate", "fresher", "entry level",
     "entry-level", "associate", "junior", "software engineer i",
     "sde i", "sde-1", "sde 1", "developer i", "engineer i", "engineer 1",
     "0-1 year", "0-2 year", "1-2 year", "upto 2", "up to 2", "early career",
