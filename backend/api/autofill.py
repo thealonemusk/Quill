@@ -105,6 +105,7 @@ class Fill(BaseModel):
     confidence: str = "high"       # high | low
     reason: str = ""
     values: List[str] = Field(default_factory=list)   # multiselect: pick each
+    pick_first: bool = False       # choose the first real option (e.g. "How Did You Hear About Us?")
 
 
 class ResolveResponse(BaseModel):
@@ -369,7 +370,16 @@ def _resolve_one(
         return Fill(**base, action="skip", reason="no match")
 
     if field.tag == "select" or field.options:
-        choice = pick_option_for_key(field.options, desired, key)
+        if key == "how_heard":
+            choice = next(
+                (o for o in field.options
+                 if (o or "").strip().lower() not in {"", "-", "--", "select", "select one",
+                                                      "select...", "select an option", "please select",
+                                                      "choose", "choose one"}),
+                None,
+            )
+        else:
+            choice = pick_option_for_key(field.options, desired, key)
         if not choice:
             return Fill(**base, action="skip", value=desired, options=field.options,
                         confidence="low", reason="no matching option")
@@ -378,7 +388,7 @@ def _resolve_one(
 
     if field.role == "combobox" or field.tag not in {"input", "textarea"}:
         return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
-                    values=_option_candidates(key, desired))
+                    values=_option_candidates(key, desired), pick_first=(key == "how_heard"))
 
     if ftype in TEXTUAL_TYPES or field.tag in {"input", "textarea"}:
         return Fill(**base, action="text", value=desired, key=key,

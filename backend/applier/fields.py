@@ -9,8 +9,10 @@ from backend.applier.profile import ApplicantProfile, Education
 
 # Longer aliases first so "first name" wins over "name".
 FIELD_ALIASES: List[Tuple[str, Tuple[str, ...]]] = [
-    ("first_name", ("first name", "firstname", "given name", "legal first", "preferred first")),
-    ("last_name", ("last name", "lastname", "surname", "family name", "legal last")),
+    ("first_name", ("preferred first name", "preferred given name", "preferred first", "preferredfirstname",
+                    "first name", "firstname", "given name", "legal first")),
+    ("last_name", ("preferred last name", "preferred family name", "preferred last", "preferredlastname",
+                   "last name", "lastname", "surname", "family name", "legal last")),
     ("full_name", ("full name", "legal name", "applicant name", "your name", "candidate name",
                    "preferred name")),
     ("email", ("email address", "e-mail", "email")),
@@ -64,12 +66,14 @@ YES_TRUE = {"yes", "true", "y", "1"}
 OPTION_FALLBACKS: Dict[str, Tuple[str, ...]] = {
     "phone_device_type": ("Mobile", "Cell", "Cell Phone", "Mobile Phone", "Phone", "Main", "Home"),
     "degree": (
-        "B.Tech", "Bachelor of Technology", "Bachelor's Degree", "Bachelors",
+        "Bachelor's Degree", "Bachelor of Technology", "B.Tech", "Bachelors",
         "Bachelor of Engineering", "Bachelor of Science", "B.S.", "Undergraduate",
     ),
     "major": (
-        "Computer Science and Engineering", "Computer Science",
-        "Computer Engineering", "Software Engineering", "Information Technology",
+        "Computer Science", "Computer and Information Science",
+        "Computer Engineer", "Computer Engineering",
+        "Computer Science and Engineering", "Software Engineering",
+        "Information Technology",
     ),
     "language_proficiency": (
         "Fluent", "Native or Bilingual", "Native", "Full Professional",

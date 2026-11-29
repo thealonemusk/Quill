@@ -28,6 +28,7 @@ from backend.applier.fields import (  # noqa: E402
     match_field_key,
     match_question_key,
     pick_option,
+    pick_option_for_key,
     resolve_value,
 )
 from backend.applier.profile import ApplicantProfile, load_profile  # noqa: E402
@@ -170,6 +171,8 @@ def test_work_auth(profile: ApplicantProfile) -> None:
 def test_still_answers(profile: ApplicantProfile) -> None:
     section("Normal answers survive")
     check("First Name", resolve_value(profile, "First Name"), profile.first_name)
+    check("Preferred First Name", resolve_value(profile, "Preferred First Name"), profile.first_name)
+    check("Preferred Last Name", resolve_value(profile, "Preferred Last Name"), profile.last_name)
     check("Phone number", resolve_value(profile, "Phone number"), profile.phone_e164())
     check("State", resolve_value(profile, "State"), profile.state)
     check("Veteran status", resolve_value(profile, "Veteran Status"), profile.veteran)
@@ -177,6 +180,16 @@ def test_still_answers(profile: ApplicantProfile) -> None:
     check("honeypot is skipped", is_skip_field("Leave this field blank", "hp", ""), True)
     check("beecatcher is skipped", is_skip_field("", "", "", "beecatcher"), True)
     check("a real field is not skipped", is_skip_field("First Name", "first_name", "given-name"), False)
+    check(
+        "major fallback picks Computer and Information Science",
+        pick_option_for_key(["Biology", "Computer and Information Science", "History"], "Computer Science", "major"),
+        "Computer and Information Science",
+    )
+    check(
+        "major fallback picks Computer Engineer",
+        pick_option_for_key(["Biology", "Computer Engineer", "History"], "Computer Science", "major"),
+        "Computer Engineer",
+    )
 
 
 # ── Browser: _committed, _typeahead, Lever checkboxes ────────────────────────

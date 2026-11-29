@@ -281,8 +281,25 @@
 
   /** The question a radio/checkbox group answers, as opposed to one option's text. */
   function groupLabelFor(el) {
+    const isCheckbox = (el.getAttribute("type") || "").toLowerCase() === "checkbox";
+    // Workday wraps an entire Work Experience / Education / Language entry in
+    // a <fieldset><legend>Work Experience 1</legend>. For a standalone checkbox
+    // inside that block ("I currently work here", "I am fluent in this
+    // language"), climbing to the section's fieldset overwrote the checkbox's
+    // own label with "Work Experience 1". Only use a fieldset/group legend for
+    // a checkbox when that container is an actual multi-checkbox question.
+    const isCheckboxGroupContainer = (box) => {
+      if (!box) return false;
+      if (!isCheckbox) return true;
+      const checkboxes = box.querySelectorAll('input[type="checkbox"]').length;
+      const otherInputs = box.querySelectorAll(
+        'input:not([type="checkbox"]):not([type="hidden"]), textarea, select'
+      ).length;
+      return checkboxes > 1 && otherInputs === 0;
+    };
+
     const fieldset = el.closest("fieldset");
-    if (fieldset) {
+    if (fieldset && isCheckboxGroupContainer(fieldset)) {
       const legend = fieldset.querySelector("legend");
       if (legend) {
         const text = clean(legend.innerText);
@@ -290,14 +307,14 @@
       }
     }
     const group = el.closest('[role="radiogroup"], [role="group"]');
-    if (group) {
+    if (group && isCheckboxGroupContainer(group)) {
       const aria = clean(labelFromAria(group));
       if (aria) return aria;
     }
     const wrap = el.closest(
       `${WORKDAY_FORM_FIELD}, .application-question, [class*="question"], .field, .form-field`
     );
-    if (wrap) {
+    if (wrap && (!isCheckbox || !wrap.querySelector('input:not([type="checkbox"]):not([type="hidden"]), textarea, select'))) {
       // Explicit question labels first (Lever uses <div class="application-label">,
       // while each radio option has its own <label>). A naive querySelector('label')
       // grabbed the first radio's "Yes" label as the question for the "No" radio.
@@ -591,7 +608,9 @@
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden") return false;
     const label = (el.labels && el.labels[0]) || el.closest("label");
-    return !!(label && isVisible(label));
+    if (label && isVisible(label)) return true;
+    const panel = el.closest('[data-automation-id="checkboxPanel"], [data-automation-id^="formField-"]');
+    return !!(panel && isVisible(panel));
   }
 
   /** Workday overlays dateSection*-display over the spinbutton, sometimes with opacity: 0. */
@@ -644,7 +663,7 @@
       option_label: isChoice ? optionLabelFor(el) : "",
       group_key: type === "radio" ? groupKeyFor(el) : "",
       value,
-      checked: isChoice ? !!el.checked : false,
+      checked: isChoice ? (!!el.checked || el.getAttribute("aria-checked") === "true") : false,
       required: !!el.required || el.getAttribute("aria-required") === "true",
       options,
       role: el.getAttribute("role") || "",

@@ -797,19 +797,25 @@
     if (el.disabled) return false;
     if (isChecked(el)) return true;
     const label = (el.labels && el.labels[0]) || el.closest("label");
+    const panel = el.closest('[data-automation-id="checkboxPanel"]');
     if (isVisible(el)) {
       el.scrollIntoView({ block: "center" });
       el.click();
       if (await waitFor(() => isChecked(el), 600)) return true;
-    } else if (!label || !isVisible(label)) {
+    } else if (!(label && isVisible(label)) && !(panel && isVisible(panel))) {
       return false;
     }
 
     // Some tenants only bind the handler to the visible label (or hide the
-    // native box with opacity:0 behind a custom styled label).
+    // native box with opacity:0 behind a custom styled label/checkboxPanel).
     if (label && isVisible(label)) {
       label.scrollIntoView({ block: "center" });
       label.click();
+      if (await waitFor(() => isChecked(el), 600)) return true;
+    }
+    if (panel && panel !== el && isVisible(panel)) {
+      panel.scrollIntoView({ block: "center" });
+      panel.click();
       if (await waitFor(() => isChecked(el), 600)) return true;
     }
     return isChecked(el);
@@ -1179,6 +1185,81 @@
   }
 
   /**
+   * Pick the first real option from a dropdown/prompt (used explicitly for
+   * "How Did You Hear About Us?", where employer taxonomies vary wildly and
+   * Workday often nests a category folder above a sub-list of choices).
+   */
+  async function fillComboboxFirst(el) {
+    if (!isVisible(el)) return false;
+    const container = workdayContainer(el);
+    const chipsBefore = container ? workdayChips(container) : 0;
+    const shownBefore = container ? shownIn(container) : norm(el.innerText || el.value || "");
+    const existingPopups = snapshotPopups();
+
+    const trigger =
+      (container &&
+        (container.querySelector('[data-automation-id="promptIcon"], button, input') ||
+          container)) ||
+      el;
+    if (!(await openWidget(trigger))) return false;
+    if (container && trigger !== container && !workdayPopup(container).popup) {
+      container.click();
+      await sleep(300);
+    }
+
+    const realOptions = () => {
+      if (container) {
+        const { popup, owned } = workdayPopup(container);
+        if (popup) {
+          const rows = workdayOptionNodes(popup).filter((r) => {
+            const t = norm(optionText(r));
+            return t && !TRANSIENT_OPTION.test(t) && !/^select( one| an option|\.\.\.)?$|^please select$|^-$|^--$/.test(t);
+          });
+          const key = rows.map((r) => norm(optionText(r))).join("|");
+          const untouchedDecoy =
+            !owned && existingPopups.has(popup) && existingPopups.get(popup) === key;
+          if (!untouchedDecoy && rows.length) return rows;
+        }
+      }
+      return visibleOptions().filter((o) => {
+        const t = norm(optionText(o));
+        return t && !TRANSIENT_OPTION.test(t) && !/^select( one| an option|\.\.\.)?$|^please select$|^-$|^--$/.test(t);
+      });
+    };
+
+    const committed = () => {
+      if (container) {
+        return workdayChips(container) > chipsBefore || shownIn(container) !== shownBefore;
+      }
+      const now = norm(el.innerText || el.value || "");
+      return !!now && now !== shownBefore;
+    };
+
+    // Up to 2 levels: handles Workday's cascading "How Did You Hear About Us?"
+    // where clicking category #1 (e.g. "Job Board") opens a sub-list.
+    for (let depth = 0; depth < 2; depth += 1) {
+      if (!(await waitFor(() => realOptions().length > 0, 2200))) break;
+      const rows = realOptions();
+      const first = rows[0];
+      const sigBefore = rows.map((r) => norm(optionText(r))).join("|");
+      first.scrollIntoView({ block: "nearest" });
+      first.click();
+      await sleep(350);
+      if (committed()) {
+        await sleep(150);
+        return true;
+      }
+      // If a sub-list replaced the rows, loop once more to click its first option.
+      const nextSig = realOptions().map((r) => norm(optionText(r))).join("|");
+      if (!nextSig || nextSig === sigBefore) break;
+    }
+
+    closeListbox();
+    await sleep(150);
+    return committed();
+  }
+
+  /**
    * Drive a non-native dropdown: Workday's listbox button, react-select, or any
    * [role="combobox"]. Returns true only if an option was actually chosen.
    *
@@ -1187,8 +1268,9 @@
    * until the listbox opens, so the backend cannot know that this tenant
    * offers "Phone" and "Main" but no "Mobile".
    */
-  async function fillCombobox(el, value) {
+  async function fillCombobox(el, value, pickFirst) {
     if (!isVisible(el)) return false;
+    if (pickFirst) return fillComboboxFirst(el);
     const candidates = (Array.isArray(value) ? value : [value]).filter(Boolean);
     if (!candidates.length) return false;
 
@@ -1407,10 +1489,10 @@
             break;
           case "select":
             ok = fillSelect(el, fill.value);
-            if (!ok) ok = await fillCombobox(el, comboCandidates(fill));
+            if (!ok) ok = await fillCombobox(el, comboCandidates(fill), !!fill.pick_first);
             break;
           case "combobox":
-            ok = await fillCombobox(el, comboCandidates(fill));
+            ok = await fillCombobox(el, comboCandidates(fill), !!fill.pick_first);
             break;
           case "multiselect":
             ok = await fillMultiselect(el, fill.values && fill.values.length ? fill.values : [fill.value]);

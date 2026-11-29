@@ -28,7 +28,7 @@
   // before closing the tally without it. Generous: a Workday frame with ten
   // skills and two employers takes well over the old fixed 15 seconds. A test
   // may lower it through `TA.frameReportCapMs`.
-  const FRAME_REPORT_CAP_MS = 120000;
+  const FRAME_REPORT_CAP_MS = 240000;
   const frameCap = () => TA.frameReportCapMs || FRAME_REPORT_CAP_MS;
 
   let runSeq = 0;

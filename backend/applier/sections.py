@@ -113,7 +113,7 @@ def _experience_value(exp: Experience, label: str) -> str:
     # Spellings seen across tenants for the "this is my current job" checkbox.
     # Deliberately does not include "current employer" — that labels the
     # company name box on some tenants, and answering it "Yes" loses the name.
-    if any(x in n for x in ("currently work", "currently working", "work here",
+    if any(x in n for x in ("currently work", "currently working", "work here", "currentlyworkhere",
                             "current position", "present position", "still work")):
         return "Yes" if _is_current(exp) else "No"
     # Description is checked before title: Workday labels the free-text box
@@ -237,7 +237,7 @@ def section_value(
     return ""
 
 
-def skill_list(profile: ApplicantProfile, limit: int = 18) -> List[str]:
+def skill_list(profile: ApplicantProfile, limit: int = 60) -> List[str]:
     """
     Individual skills for a multi-select widget.
 

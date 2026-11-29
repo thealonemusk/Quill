@@ -122,7 +122,7 @@ async def run_unit() -> None:
         check("phone country code is separate", dom["wd_phone"].startswith("+"), False)
         check("country dropdown", dom["wd_country"], "India")
         check("phone device type", dom["wd_phone_type"], "Mobile")
-        check("source multiselect", dom["wd_source"], "Company Website")
+        check("source multiselect", dom["wd_source"], "LinkedIn")
         check("sponsorship", dom["wd_sponsor"], "No")
         check("work authorization", dom["wd_auth"], "Yes")
         check("resume upload", dom["wd_resume"], "!")
@@ -134,9 +134,9 @@ async def run_unit() -> None:
 
         print("\nGreenhouse — native selects and a react-select combobox")
         check("school select", dom["gh_school"], "National Institute")
-        check("degree select", dom["gh_degree"], "B.Tech")
+        check("degree select", dom["gh_degree"], "Bachelor's Degree")
         check("gender select", dom["gh_gender"], "Decline")
-        check("how-heard combobox", dom["gh_hear"], "Company website")
+        check("how-heard combobox", dom["gh_hear"], "LinkedIn")
         check("date input is ISO", len(dom["gh_start"]), 10)
         check("consent checkbox", dom["gh_consent"], True)
         check("resume upload", dom["gh_resume"], "!")
@@ -243,7 +243,7 @@ async def run_sections() -> None:
         check("entry 2 is the 2nd job", dom["e2_title"], "Software Developer Intern")
         check("entry 2 company", dom["e2_company"], "Denr")
         check("education school", dom["school"], "National Institute")
-        check("education degree", dom["degree"], "B.Tech")
+        check("education degree", dom["degree"], "Bachelor's Degree")
         check("education field", dom["field"], "Computer Science")
         check("education gpa", dom["gpa"], "7.79")
         check("website 1 = linkedin", dom["w1"], "linkedin.com")
@@ -3201,8 +3201,8 @@ def install_test_db() -> None:
                 education=[
                     profile_mod.Education(
                         school="National Institute of Technology, Jalandhar",
-                        degree="Bachelor of Technology",
-                        major="Computer Science and Engineering",
+                        degree="Bachelor's Degree",
+                        major="Computer Science",
                         start_year="2021",
                         end_year="2025",
                     )
@@ -3250,6 +3250,173 @@ def install_test_db() -> None:
         autofill_api.load_profile = _fixture_profile
 
 
+WORKDAY_MY_INFO_AND_CURRENT_WORK_HTML = """
+<!doctype html><html><body>
+<div data-automation-id="formField-preferredFirstName">
+  <label for="pref-first">Preferred First Name</label>
+  <input id="pref-first" type="text" data-automation-id="legalNameSection_preferredFirstName">
+</div>
+
+<div data-automation-id="formField-source">
+  <label id="src-lbl">How Did You Hear About Us?*</label>
+  <div data-automation-id="multiSelectContainer" id="src-ms" aria-labelledby="src-lbl" role="combobox">
+    <ul data-automation-id="selectedItemList" id="src-chips"></ul>
+    <input id="src-in" type="text" placeholder="Search" aria-labelledby="src-lbl">
+  </div>
+</div>
+
+<div class="field">
+  <label for="src-select">How Did You Hear About Us?</label>
+  <select id="src-select">
+    <option value="">Select One</option>
+    <option value="fair">Career Fair</option>
+    <option value="li">LinkedIn</option>
+  </select>
+</div>
+
+<fieldset>
+  <legend>Work Experience 1</legend>
+  <div data-automation-id="formField-jobTitle">
+    <label for="workExperience-1--jobTitle">Job Title</label>
+    <input id="workExperience-1--jobTitle" type="text" value="Software Engineer">
+  </div>
+  <div data-automation-id="formField-company">
+    <label for="workExperience-1--company">Company</label>
+    <input id="workExperience-1--company" type="text" value="Paytm">
+  </div>
+  <div data-automation-id="formField-currentlyWorkHere">
+    <label for="workExperience-1--currentlyWorkHere">I currently work here</label>
+    <div data-automation-id="checkboxPanel" id="cb1-panel" style="width:20px;height:20px;display:inline-block;">
+      <input id="workExperience-1--currentlyWorkHere" type="checkbox"
+             data-automation-id="currentlyWorkHere" aria-checked="false"
+             style="opacity:0;width:1px;height:1px;">
+    </div>
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>Work Experience 2</legend>
+  <div data-automation-id="formField-jobTitle">
+    <label for="workExperience-2--jobTitle">Job Title</label>
+    <input id="workExperience-2--jobTitle" type="text" value="Software Developer Intern">
+  </div>
+  <div data-automation-id="formField-company">
+    <label for="workExperience-2--company">Company</label>
+    <input id="workExperience-2--company" type="text" value="Denr Financial Services">
+  </div>
+  <div data-automation-id="formField-currentlyWorkHere">
+    <label for="workExperience-2--currentlyWorkHere">I currently work here</label>
+    <div data-automation-id="checkboxPanel" id="cb2-panel">
+      <input id="workExperience-2--currentlyWorkHere" type="checkbox"
+             data-automation-id="currentlyWorkHere" aria-checked="false">
+    </div>
+  </div>
+</fieldset>
+
+<script>
+// Cascading Workday "How Did You Hear About Us?*" prompt:
+// Level 1 categories -> clicking "Job Board" drills into Level 2 choices -> commits chip.
+(function() {
+  const ms = document.getElementById('src-ms');
+  const inp = document.getElementById('src-in');
+  const chips = document.getElementById('src-chips');
+  let popup = null;
+  function renderRows(items, onPick) {
+    if (!popup) {
+      popup = document.createElement('div');
+      popup.setAttribute('data-automation-widget', 'wd-popup');
+      popup.setAttribute('data-associated-widget', 'src-ms');
+      document.body.appendChild(popup);
+    }
+    popup.innerHTML = '';
+    for (const label of items) {
+      const row = document.createElement('div');
+      row.setAttribute('data-automation-id', 'promptOption');
+      row.setAttribute('data-automation-label', label);
+      row.textContent = label;
+      row.addEventListener('click', () => onPick(label));
+      popup.appendChild(row);
+    }
+  }
+  function openRoot() {
+    renderRows(['Job Board', 'Referral', 'Social Media'], (cat) => {
+      if (cat === 'Job Board') {
+        renderRows(['Indeed', 'LinkedIn', 'Glassdoor'], (sub) => {
+          const li = document.createElement('li');
+          li.setAttribute('data-automation-id', 'selectedItem_0');
+          li.textContent = sub;
+          chips.appendChild(li);
+          popup.remove();
+          popup = null;
+        });
+      }
+    });
+  }
+  ms.addEventListener('click', openRoot);
+  inp.addEventListener('click', (e) => { e.stopPropagation(); openRoot(); });
+
+  // Custom checkboxPanel handler (simulates Workday hiding native input with opacity:0).
+  const cb1 = document.getElementById('workExperience-1--currentlyWorkHere');
+  const cb1Panel = document.getElementById('cb1-panel');
+  const toggle1 = (e) => {
+    e.preventDefault();
+    setTimeout(() => {
+      const next = cb1.getAttribute('aria-checked') !== 'true';
+      cb1.setAttribute('aria-checked', String(next));
+      cb1.checked = next;
+    }, 30);
+  };
+  cb1Panel.addEventListener('click', toggle1);
+  document.querySelector('label[for="workExperience-1--currentlyWorkHere"]').addEventListener('click', toggle1);
+})();
+</script>
+</body></html>
+"""
+
+
+async def run_workday_my_info_and_current_work() -> None:
+    """Preferred First Name, cascading How Did You Hear first-option, and Work Experience 1 'I currently work here' inside <fieldset>."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+
+    from backend.api.main import app
+
+    client = TestClient(app, base_url=LOCAL_API)
+    url = "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/SWE_R-99/apply"
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.route("https://acme.wd5.myworkdayjobs.com/**", lambda r: r.fulfill(
+            status=200, content_type="text/html", body=WORKDAY_MY_INFO_AND_CURRENT_WORK_HTML,
+        ))
+        await page.goto(url)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        scraped = await page.evaluate("() => { window.__s = window.__TA.scrape(); return window.__s.fields; }")
+        resp = client.post("/api/autofill/resolve", json={"url": url, "fields": scraped})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        await page.evaluate("(fills) => window.__TA.applyFills(fills, window.__s.elements)", data["fills"])
+
+        dom = await page.evaluate("""() => ({
+          prefFirst: document.getElementById('pref-first').value,
+          srcChip: (document.querySelector('#src-chips li') || {}).textContent || '',
+          srcSelect: document.getElementById('src-select').value,
+          cb1: document.getElementById('workExperience-1--currentlyWorkHere').checked,
+          cb2: document.getElementById('workExperience-2--currentlyWorkHere').checked,
+        })""")
+
+        print("\nWorkday My Info + Current Work checkbox")
+        check("Preferred First Name -> Ashutosh", dom["prefFirst"], "Ashutosh")
+        check("How Did You Hear cascading -> first option (Indeed)", dom["srcChip"], "Indeed")
+        check("How Did You Hear <select> -> first non-placeholder (fair)", dom["srcSelect"], "fair")
+        check("Paytm 'I currently work here' checked inside <fieldset>", dom["cb1"], True)
+        check("Denr 'I currently work here' stays unchecked", dom["cb2"], False)
+        await browser.close()
+
+
 async def main() -> None:
     install_test_db()
     await run_unit()
@@ -3274,6 +3441,7 @@ async def main() -> None:
     await run_workday_dates_hardening()
     await run_workday_skills_hardening()
     await run_workday_my_experience_sections()
+    await run_workday_my_info_and_current_work()
     if "--integration" in sys.argv:
         await run_real_extension_worlds()
         await run_integration()
