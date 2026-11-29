@@ -34,6 +34,7 @@ from backend.applier.fields import (
     pick_option,
     pick_option_for_key,
     resolve_value,
+    value_for_key,
 )
 from backend.applier.profile import ApplicantProfile, load_profile
 from backend.config import settings
@@ -198,6 +199,18 @@ def _is_resume_input(field: ScrapedField) -> bool:
 
 SKILL_LABELS = ("skill", "skills", "key skills", "technical skills", "competenc")
 
+# Standard structural `name` attributes on Lever (and similar forms) used only
+# when a field's visible label produced no match.
+STRUCTURAL_NAME_KEYS = {
+    "org": "current_company",
+    "urls[linkedin]": "linkedin",
+    "urls[github]": "github",
+    "urls[portfolio]": "portfolio",
+    "urls[other]": "portfolio",
+    "comments": "cover_letter",
+    "additionalinformation": "cover_letter",
+}
+
 
 def _is_skill_multiselect(field: ScrapedField, label: str) -> bool:
     """A skills picker takes many taxonomy entries, not one comma-joined string."""
@@ -206,10 +219,12 @@ def _is_skill_multiselect(field: ScrapedField, label: str) -> bool:
         return False
     # A plain text box is happy with the whole skills line; only a picker needs
     # the values fed in one at a time.
+    auto = field.automation.lower()
     return (
         field.role == "combobox"
         or field.tag not in {"input", "textarea"}
-        or "multiselect" in field.automation.lower()
+        or "multiselect" in auto
+        or "searchbox" in auto
     )
 
 
@@ -271,6 +286,18 @@ def _resolve_one(
             return Fill(**base, action="skip", reason="not a resume input")
         return Fill(**base, action="file", key="resume", reason="resume")
 
+    # A skills picker may already hold 1-2 resume-parsed chips; keep adding the
+    # remaining profile skills rather than skipping the whole picker as filled.
+    if _is_skill_multiselect(field, label):
+        skills = skill_list(profile)
+        if skills:
+            existing = {s.strip().lower() for s in re.split(r"[,;\n]+", field.value or "") if s.strip()}
+            remaining = skills if overwrite else [s for s in skills if s.lower() not in existing]
+            if not remaining:
+                return Fill(**base, action="skip", reason="already filled")
+            return Fill(**base, action="multiselect", value=remaining[0], values=remaining,
+                        key="skills", confidence="low")
+
     already_set = bool((field.value or "").strip())
     if already_set and not overwrite and ftype != "checkbox":
         return Fill(**base, action="skip", reason="already filled")
@@ -278,21 +305,28 @@ def _resolve_one(
     # A field inside a repeating block answers for *that* entry — "Company" in
     # work-experience 2 is the second employer, not the current one.
     if field.section_kind in KINDS:
-        desired = section_value(profile, field.section_kind, field.section_index or 1, label)
-        key = f"{field.section_kind}[{field.section_index or 1}]"
-        if not desired:
+        idx_num = field.section_index or 1
+        desired = section_value(profile, field.section_kind, idx_num, label)
+        key = f"{field.section_kind}[{idx_num}]"
+        if desired:
+            return _emit(field, base, desired, key, ftype)
+        # On entry 1 of a flat form (e.g. standalone "Location" / "Company"),
+        # fall through to the flat resolver if the section entry has no value;
+        # date/current-job fields stay skipped so an active job's "To" stays blank.
+        is_date_or_current = any(
+            w in label.lower() for w in ("from", "to", "start", "end", "month", "year", "currently", "work here")
+        )
+        if idx_num > 1 or is_date_or_current or ftype == "checkbox":
             return Fill(**base, action="skip", key=key, reason="no value for this entry")
-        return _emit(field, base, desired, key, ftype)
-
-    # A skills picker takes many values, not one string.
-    if _is_skill_multiselect(field, label):
-        skills = skill_list(profile)
-        if skills:
-            return Fill(**base, action="multiselect", value=skills[0], values=skills,
-                        key="skills", confidence="low")
 
     desired = resolve_value(profile, label, job_title, company)
     key = match_field_key(label) or ""
+
+    if not desired and field.name:
+        name_key = STRUCTURAL_NAME_KEYS.get(field.name.strip().lower(), "")
+        if name_key:
+            desired = value_for_key(profile, name_key, job_title, company)
+            key = name_key
 
     if ftype in {"tel", "phone"} or "phone" in f"{label} {field.name}".lower():
         desired = _phone_value(profile, field, desired)

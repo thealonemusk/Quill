@@ -22,6 +22,7 @@
     '[role="option"]',
     ".select__option",
     '[class*="select__option"]',
+    ".dropdown-location",
     "li[data-value]",
   ].join(", ");
 
@@ -139,8 +140,8 @@
     return style.display !== "none" && style.visibility !== "hidden";
   }
 
-  /** Write a value the way a user would, so React's value tracker stays in sync. */
-  function setNativeValue(el, value) {
+  /** Write DOM .value via native setter without firing input/change events. */
+  function setDomValueOnly(el, value) {
     const proto =
       el instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
@@ -153,6 +154,11 @@
     } else {
       el.value = value;
     }
+  }
+
+  /** Write a value the way a user would, so React's value tracker stays in sync. */
+  function setNativeValue(el, value) {
+    setDomValueOnly(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
@@ -193,20 +199,31 @@
    * are defined onto the event by hand.
    */
   function pressEnter(el) {
-    for (const type of ["keydown", "keypress", "keyup"]) {
-      const ev = new KeyboardEvent(type, {
-        key: "Enter",
-        code: "Enter",
-        bubbles: true,
-        cancelable: true,
-      });
-      try {
-        Object.defineProperty(ev, "keyCode", { get: () => 13 });
-        Object.defineProperty(ev, "which", { get: () => 13 });
-      } catch (e) {
-        /* non-configurable in some engines; key/code still carry it */
+    // Guard against Enter accidentally submitting an enclosing form.
+    const form = el && el.form;
+    const blockSubmit = (e) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    if (form) form.addEventListener("submit", blockSubmit, true);
+    try {
+      for (const type of ["keydown", "keypress", "keyup"]) {
+        const ev = new KeyboardEvent(type, {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        });
+        try {
+          Object.defineProperty(ev, "keyCode", { get: () => 13 });
+          Object.defineProperty(ev, "which", { get: () => 13 });
+        } catch (e) {
+          /* non-configurable in some engines; key/code still carry it */
+        }
+        el.dispatchEvent(ev);
       }
-      el.dispatchEvent(ev);
+    } finally {
+      if (form) form.removeEventListener("submit", blockSubmit, true);
     }
   }
 
@@ -260,10 +277,14 @@
   // Which is why typing and waiting never worked here no matter how long it
   // waited: nothing was listening to what was typed.
 
-  const WD_CONTAINER = '[data-automation-id="multiSelectContainer"]';
-  const WD_CHIP = '[data-automation-id="selectedItemList"] > li';
-  const WD_OPTION = '[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]';
-  const WD_POPUP = '[data-automation-widget="wd-popup"]';
+  const WD_CONTAINER =
+    '[data-automation-id="multiSelectContainer"], [data-automation-id="multiselectInputContainer"]';
+  const WD_CHIP =
+    '[data-automation-id="selectedItemList"] > li, [data-automation-id="selectedItem"]';
+  const WD_OPTION =
+    '[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"], [role="option"]';
+  const WD_POPUP =
+    '[data-automation-widget="wd-popup"], [data-automation-id="activeListContainer"]';
 
   /**
    * Call React's handler on `el` through react-bridge.js, which runs in the
@@ -273,19 +294,28 @@
    * typing. Returns "ok", "noprops", or "nobridge" when nothing answered.
    */
   let reactSeq = 0;
-  function viaBridge(el, msg) {
+  function viaBridgeMeta(el, msg) {
     const token = `ta${Date.now().toString(36)}${(reactSeq += 1)}`;
-    el.setAttribute("data-Quill-react", token);
-    el.removeAttribute("data-Quill-react-result");
+    el.setAttribute("data-quill-react", token);
+    el.removeAttribute("data-quill-react-result");
+    el.removeAttribute("data-quill-react-fiber");
     try {
       document.dispatchEvent(
         new CustomEvent("Quill:react", { detail: JSON.stringify({ token, ...msg }) })
       );
-      return el.getAttribute("data-Quill-react-result") || "nobridge";
+      return {
+        result: el.getAttribute("data-quill-react-result") || "nobridge",
+        hasFiber: el.getAttribute("data-quill-react-fiber") === "1",
+      };
     } finally {
-      el.removeAttribute("data-Quill-react");
-      el.removeAttribute("data-Quill-react-result");
+      el.removeAttribute("data-quill-react");
+      el.removeAttribute("data-quill-react-result");
+      el.removeAttribute("data-quill-react-fiber");
     }
+  }
+
+  function viaBridge(el, msg) {
+    return viaBridgeMeta(el, msg).result;
   }
 
   async function waitFor(test, timeoutMs) {
@@ -307,24 +337,56 @@
     return el.closest(WD_CONTAINER) || el.querySelector?.(WD_CONTAINER) || null;
   }
 
+  /** The formField wrapper if present, so sibling selectedItemLists count too. */
+  function workdayScope(container) {
+    if (!container || !container.closest) return container;
+    return (
+      container.closest(
+        '[data-automation-id*="formField"], [data-automation-id*="FormField"]'
+      ) || container
+    );
+  }
+
+  function optionText(row) {
+    return (
+      (row.getAttribute && row.getAttribute("data-automation-label")) ||
+      row.innerText ||
+      row.textContent ||
+      ""
+    );
+  }
+
+  function collectWidgetIds(container) {
+    const input = container && container.querySelector("input");
+    const outer = container && container.closest('[data-automation-id="multiselectInputContainer"]');
+    const formField = workdayScope(container);
+    const raw = [
+      container && container.id,
+      container && container.getAttribute("data-uxi-widget-id"),
+      container && container.getAttribute("aria-controls"),
+      container && container.getAttribute("aria-owns"),
+      input && input.id,
+      input && input.getAttribute("data-uxi-widget-id"),
+      input && input.getAttribute("aria-controls"),
+      input && input.getAttribute("aria-owns"),
+      container && container.parentElement && container.parentElement.id,
+      outer && outer.id,
+      outer && outer.getAttribute("data-uxi-widget-id"),
+      formField && formField.id,
+    ].filter(Boolean);
+    return Array.from(new Set(raw));
+  }
+
   /**
    * The popup holding this widget's options.
    *
-   * Tied by `data-associated-widget`, so a second picker open elsewhere on the
-   * page cannot supply the rows this one gets clicked from.
+   * Tied by `data-associated-widget` (or `aria-controls`/`aria-owns`), so a
+   * second picker open elsewhere on the page cannot supply the rows this one
+   * gets clicked from.
    */
   function workdayPopup(container) {
+    const ids = collectWidgetIds(container);
     const popups = Array.from(document.querySelectorAll(WD_POPUP)).filter(isVisible);
-    if (!popups.length) return { popup: null, owned: false };
-
-    const input = container && container.querySelector("input");
-    const ids = [
-      container && container.id,
-      input && input.id,
-      input && input.getAttribute("aria-controls"),
-      input && input.getAttribute("aria-owns"),
-      container && container.getAttribute("aria-controls"),
-    ].filter(Boolean);
 
     for (const id of ids) {
       let own = null;
@@ -339,7 +401,33 @@
         own = null;
       }
       if (own) return { popup: own, owned: true };
+
+      // Direct aria-controls / aria-owns / data-associated-widget lookup when
+      // a tenant renders the listbox without `data-automation-widget="wd-popup"`.
+      const byId = document.getElementById(id);
+      if (byId && isVisible(byId) && workdayOptionNodes(byId).length) {
+        return { popup: byId, owned: true };
+      }
+      try {
+        const assoc = document.querySelector(`[data-associated-widget="${CSS.escape(id)}"]`);
+        if (assoc && isVisible(assoc) && workdayOptionNodes(assoc).length) {
+          return { popup: assoc, owned: true };
+        }
+      } catch (e) {
+        /* malformed id */
+      }
     }
+
+    // In-scope listbox rendered inside the widget's own formField wrapper.
+    const scope = workdayScope(container);
+    if (scope) {
+      const local = Array.from(
+        scope.querySelectorAll('[role="listbox"], [data-automation-id="activeListContainer"]')
+      ).find((n) => isVisible(n) && workdayOptionNodes(n).length);
+      if (local) return { popup: local, owned: true };
+    }
+
+    if (!popups.length) return { popup: null, owned: false };
 
     // Workday appends the newest popup last. Taking it is a guess, so the
     // caller is told it is one — an unowned menu only gets clicked on a row
@@ -347,45 +435,192 @@
     return { popup: popups[popups.length - 1], owned: false };
   }
 
+  function workdayOptionNodes(scope) {
+    const raw = Array.from(scope.querySelectorAll(WD_OPTION)).filter(
+      (r) => isVisible(r) && !r.closest(".iti__country-list")
+    );
+    // Prefer leaf promptOption nodes over an outer role="option" wrapper so we
+    // never duplicate the same row twice in the scan.
+    return raw.filter((n) => !raw.some((other) => other !== n && n.contains(other)));
+  }
+
+  function popupSignature(container) {
+    const { popup } = workdayPopup(container);
+    if (!popup) return "";
+    return workdayOptionNodes(popup)
+      .map((r) => norm(optionText(r)))
+      .join("|");
+  }
+
+  function snapshotPopups() {
+    const snap = new Map();
+    for (const p of Array.from(document.querySelectorAll(WD_POPUP)).filter(isVisible)) {
+      const sig = workdayOptionNodes(p)
+        .map((r) => norm(optionText(r)))
+        .join("|");
+      snap.set(p, sig);
+    }
+    return snap;
+  }
+
+  const NO_RESULTS_OPTION =
+    /^(no (matching )?(results|items|options)|no results found|no matches( found)?)\b/;
+
   /**
-   * The rows this prompt is offering, waiting for them to arrive.
+   * The rows this prompt is offering, waiting for fresh results to arrive.
    *
-   * The search runs on the server. Looking once, immediately, found an empty
-   * menu and clicked nothing — the widget sat there showing results with
-   * nothing selected, which is exactly what a search that never selects looks
-   * like. If the popup cannot be tied to this widget, prompt rows anywhere
-   * are still better than none, and the caller makes up for the uncertainty
-   * by demanding a text match.
+   * Two traps:
+   *   1. The server round-trip takes 300–1800ms while the previous skill's rows
+   *      (or a "Loading" row) sit on screen. Returning on the first non-empty
+   *      render reads stale rows and misses every skill after the first.
+   *   2. Another widget's decoy popup may already be open before our own popup
+   *      arrives. Never adopt a pre-existing unowned popup whose rows never
+   *      changed, and wait out a grace window for an owned popup.
    */
-  async function workdayRows(container, timeoutMs) {
-    const deadline = Date.now() + (timeoutMs || 3000);
+  async function workdayRows(container, want, staleKey, existingPopups, timeoutMs) {
+    const started = Date.now();
+    const deadline = started + (timeoutMs || 3000);
+    const unownedGrace = Math.min(timeoutMs || 3000, 1200);
+    const staleWait = Math.max(2200, STALE_GRACE_MS);
     let last = { rows: [], owned: false };
+    let previous = null;
+    let emptySteady = 0;
+
     while (Date.now() < deadline) {
       const { popup, owned } = workdayPopup(container);
-      const scope = popup || document;
-      const rows = Array.from(scope.querySelectorAll(WD_OPTION)).filter(isVisible);
-      if (rows.length) return { rows, owned: owned && !!popup };
-      last = { rows, owned };
+      const rows = popup ? workdayOptionNodes(popup) : [];
+      const texts = rows.map((r) => norm(optionText(r)));
+      const key = texts.join("|");
+      const hasReal = texts.some((t) => t && !TRANSIENT_OPTION.test(t));
+
+      // Fast exit when an owned popup explicitly transitioned to "No Items".
+      if (owned && rows.length && !hasReal && texts.every((t) => NO_RESULTS_OPTION.test(t))) {
+        if (!staleKey || key !== staleKey) {
+          emptySteady += 1;
+          if (emptySteady >= 2) return { rows: [], owned: true };
+        }
+      } else {
+        emptySteady = 0;
+      }
+
+      if (rows.length && hasReal) {
+        if (owned) {
+          // Take a match immediately; for a miss wait until the menu updates
+          // off staleKey (or staleWait elapses) and holds still.
+          if (bestOptionIndex(texts, want, false) >= 0) {
+            return { rows, owned: true };
+          }
+          const updated =
+            !staleKey || key !== staleKey || Date.now() - started > staleWait;
+          if (updated && key === previous) return { rows, owned: true };
+          last = { rows, owned: true };
+        } else {
+          // An unowned popup that already existed untouched before this query
+          // belongs to another control (decoy), not to our search.
+          const isUntouchedDecoy =
+            existingPopups && existingPopups.has(popup) && existingPopups.get(popup) === key;
+          if (!isUntouchedDecoy) {
+            if (Date.now() - started >= unownedGrace) {
+              return { rows, owned: false };
+            }
+            last = { rows, owned: false };
+          }
+        }
+      }
+      previous = key;
       await sleep(120);
     }
     return last;
   }
 
-  function workdayChips(container) {
+  function workdayChipTexts(container) {
     try {
-      return container.querySelectorAll(WD_CHIP).length;
+      const scope = workdayScope(container);
+      const nodes = Array.from(scope.querySelectorAll(WD_CHIP));
+      const leaves = nodes.filter(
+        (n) => !nodes.some((other) => other !== n && n.contains(other))
+      );
+      return leaves.map((n) => norm(n.innerText || n.textContent || "")).filter(Boolean);
     } catch (e) {
-      return 0;
+      return [];
+    }
+  }
+
+  function workdayChips(container) {
+    return workdayChipTexts(container).length;
+  }
+
+  function alreadySelectedChip(el, value) {
+    const target = norm(value);
+    if (!target) return false;
+    const container = workdayContainer(el);
+    if (container) {
+      if (workdayChipTexts(container).some((t) => t === target || startsWithWord(t, target))) {
+        return true;
+      }
+    }
+    try {
+      const nodes = Array.from(widgetScope(el).querySelectorAll(CHIP_SELECTOR));
+      return nodes
+        .filter((n) => !nodes.some((other) => other !== n && n.contains(other)))
+        .some((n) => {
+          const t = norm(n.textContent || "");
+          return t === target || startsWithWord(t, target);
+        });
+    } catch (e) {
+      return false;
     }
   }
 
   /** What this widget itself displays, normalised. */
   function shownIn(container) {
     try {
-      return norm(container.innerText || container.textContent || "");
+      return norm(workdayScope(container).innerText || container.textContent || "");
     } catch (e) {
       return "";
     }
+  }
+
+  function rowSelectionState(row) {
+    const menuItem = row.closest('[data-automation-id="menuItem"], [role="option"]');
+    const box =
+      (menuItem &&
+        menuItem.querySelector('input[type="checkbox"], [data-automation-id="checkboxPanel"]')) ||
+      row.querySelector('input[type="checkbox"]');
+    const selected = () =>
+      !!(
+        (menuItem && menuItem.getAttribute("aria-selected") === "true") ||
+        (box && (box.checked || box.getAttribute("aria-checked") === "true"))
+      );
+    return { menuItem, box, selected };
+  }
+
+  /** Click a Workday prompt row, falling back to its menuItem/checkbox without unticking it. */
+  async function clickWorkdayRow(row, checkLanded) {
+    const { menuItem, box, selected } = rowSelectionState(row);
+    // Already selected in the popup — clicking again would deselect it.
+    if (selected()) return true;
+
+    row.scrollIntoView({ block: "nearest" });
+    row.click();
+    if (await waitFor(checkLanded, 600)) return true;
+
+    // If row.click() already ticked the checkbox/option, wait for the chip
+    // rather than clicking again and toggling it back off.
+    if (selected()) {
+      return (await waitFor(checkLanded, 700)) || selected();
+    }
+
+    if (box && box !== row) {
+      box.click();
+      if (await waitFor(checkLanded, 700)) return true;
+      if (selected()) return (await waitFor(checkLanded, 500)) || selected();
+    }
+    if (menuItem && menuItem !== row) {
+      menuItem.click();
+      if (await waitFor(checkLanded, 700)) return true;
+    }
+    return checkLanded();
   }
 
   /**
@@ -397,7 +632,8 @@
     if (!container) return null;
     const input = container.querySelector("input");
     if (!input) return null;
-    if (viaBridge(input, { op: "probe" }) !== "ok") return null;
+    const probe = viaBridgeMeta(input, { op: "probe" });
+    if (probe.result !== "ok") return null;
 
     // One line per value, so a live tenant that commits one skill of ten says
     // which step failed for the other nine. Recording only; nothing here
@@ -405,14 +641,33 @@
     const trace = [];
     TA.skillTrace = trace;
 
+    // Tenants split between two Workday prompt mechanisms:
+    //   "tab"   — React onKeyDown(Tab) searches and commits or opens wd-popup
+    //   "enter" — Workday Skills searchBox: typing updates React state, Enter
+    //             submits the search to the server and opens wd-popup.
+    // "auto" tries Tab first and falls back to type+Enter if Tab opens nothing,
+    // then locks onto whichever mechanism works so skills 2..N run fast.
+    let mode = "auto";
     let picked = 0;
+
     for (const value of values) {
-      const step = { value, chipsBefore: 0, tab: "", committedByTab: false,
-                     popup: "", rows: [], picked: -1, clicked: "", landed: false, chipsAfter: 0 };
+      if (alreadySelectedChip(container, value)) {
+        picked += 1;
+        trace.push({ value, skipped: "already selected", landed: true });
+        continue;
+      }
+
+      const step = {
+        value, mode, chipsBefore: 0, tab: "", committedByTab: false,
+        usedEnter: false, popup: "", rows: [], picked: -1, clicked: "",
+        landed: false, chipsAfter: 0,
+      };
       trace.push(step);
       const before = workdayChips(container);
       step.chipsBefore = before;
       const shownBefore = shownIn(container);
+      const staleKey = popupSignature(container);
+      const existingPopups = snapshotPopups();
       // Evidence that THIS widget took `text`: a new chip in its own list, or
       // its own display newly reading the value. Never "some popup closed" —
       // the value goes in through React's handler, so the input is always
@@ -420,34 +675,84 @@
       const landed = (text) =>
         workdayChips(container) > before ||
         (!containsWord(shownBefore, norm(text)) && containsWord(shownIn(container), norm(text)));
-      input.focus({ preventScroll: true });
-      step.tab = viaBridge(input, { op: "keydown", key: "Tab", value });
-      if (step.tab !== "ok") continue;
 
-      // The Tab keydown runs the search. On most values it also commits, but
-      // where the taxonomy has more than one hit it just leaves the menu open
-      // — the row still has to be clicked.
-      let ok = await waitFor(() => landed(value), 700);
-      step.committedByTab = ok;
+      let ok = false;
+      let sawOwnedPopup = false;
 
-      if (!ok) {
-        const { rows, owned } = await workdayRows(container, 3000);
-        const texts = rows.map((r) => r.innerText || r.textContent);
-        step.popup = rows.length ? (owned ? "owned" : "unowned") : "none";
-        step.rows = texts.slice(0, 8).map((t) => norm(t).slice(0, 60));
-        // A popup that cannot be tied to this widget may be another control's
-        // menu, so only a row reading exactly as the answer is clicked there.
-        const i = bestOptionIndex(texts, value, !owned);
-        step.picked = i;
-        const row = i >= 0 ? rows[i] : null;
-        if (row) {
-          const rowText = row.innerText || row.textContent || value;
-          step.clicked = norm(rowText).slice(0, 60);
-          row.scrollIntoView({ block: "nearest" });
-          row.click();
-          ok = await waitFor(() => landed(rowText) || landed(value), 1200);
+      if (mode !== "enter") {
+        input.focus({ preventScroll: true });
+        step.tab = viaBridge(input, { op: "keydown", key: "Tab", value });
+        if (step.tab === "ok") {
+          ok = await waitFor(() => landed(value), 700);
+          step.committedByTab = ok;
+
+          if (!ok) {
+            const tabWait = mode === "tab" ? 3000 : 1400;
+            const { rows, owned } = await workdayRows(
+              container, value, staleKey, existingPopups, tabWait
+            );
+            if (owned && rows.length) sawOwnedPopup = true;
+            const texts = rows.map((r) => optionText(r));
+            step.popup = rows.length ? (owned ? "owned" : "unowned") : "none";
+            step.rows = texts.slice(0, 8).map((t) => norm(t).slice(0, 60));
+            // A popup that cannot be tied to this widget may be another control's
+            // menu, so only a row reading exactly as the answer is clicked there.
+            const i = bestOptionIndex(texts, value, !owned);
+            step.picked = i;
+            const row = i >= 0 ? rows[i] : null;
+            if (row) {
+              const rowText = optionText(row) || value;
+              step.clicked = norm(rowText).slice(0, 60);
+              ok = await clickWorkdayRow(row, () => landed(rowText) || landed(value));
+            }
+          }
+          if (ok && mode === "auto") mode = "tab";
         }
       }
+
+      // Workday Skills searchBox fallback: type via native setter (triggers
+      // React onChange) + press Enter once (real DOM Enter when React fiber
+      // delegation is mounted so we never double-fire onKeyDown, else bridge),
+      // then wait for fresh server-returned rows in wd-popup and click.
+      if (!ok && mode !== "tab" && !sawOwnedPopup) {
+        step.usedEnter = true;
+        try {
+          if (document.activeElement !== input) {
+            container.click();
+            input.focus({ preventScroll: true });
+          }
+        } catch (e) { /* ignore focus errors */ }
+        setNativeValue(input, "");
+        setNativeValue(input, value);
+        await sleep(180);
+        if (probe.hasFiber && input.value === value) {
+          pressEnter(input);
+        } else {
+          const enterRes = viaBridge(input, { op: "keydown", key: "Enter", value });
+          if (enterRes !== "ok") pressEnter(input);
+        }
+
+        ok = await waitFor(() => landed(value), 450);
+        if (!ok) {
+          const { rows, owned } = await workdayRows(
+            container, value, staleKey, existingPopups, 3000
+          );
+          const texts = rows.map((r) => optionText(r));
+          step.popup = rows.length ? (owned ? "owned" : "unowned") : "none";
+          step.rows = texts.slice(0, 8).map((t) => norm(t).slice(0, 60));
+          const i = bestOptionIndex(texts, value, !owned);
+          step.picked = i;
+          const row = i >= 0 ? rows[i] : null;
+          if (row) {
+            const rowText = optionText(row) || value;
+            step.clicked = norm(rowText).slice(0, 60);
+            ok = await clickWorkdayRow(row, () => landed(rowText) || landed(value));
+          }
+        }
+        if (input.value) setNativeValue(input, "");
+        if (ok && mode === "auto") mode = "enter";
+      }
+
       step.landed = ok;
       step.chipsAfter = workdayChips(container);
       if (ok) picked += 1;
@@ -457,8 +762,8 @@
     // The popup is dismissed rather than left hanging over the next field.
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     try {
-      console.info(`[Quill] skills: ${picked}/${values.length} committed`);
-      console.table(trace.map((s) => ({ ...s, rows: s.rows.join(" | ") })));
+      console.info(`[Quill] skills: ${picked}/${values.length} committed (mode=${mode})`);
+      console.table(trace.map((s) => ({ ...s, rows: (s.rows || []).join(" | ") })));
     } catch (e) { /* the trace must never cost the fill */ }
     return picked;
   }
@@ -489,15 +794,21 @@
    * reverts, leaving the box visibly unticked while the run reported success.
    */
   async function fillCheckbox(el) {
-    if (!isVisible(el) || el.disabled) return false;
+    if (el.disabled) return false;
     if (isChecked(el)) return true;
-    el.scrollIntoView({ block: "center" });
-    el.click();
-    if (await waitFor(() => isChecked(el), 600)) return true;
-
-    // Some tenants only bind the handler to the visible label.
     const label = (el.labels && el.labels[0]) || el.closest("label");
-    if (label) {
+    if (isVisible(el)) {
+      el.scrollIntoView({ block: "center" });
+      el.click();
+      if (await waitFor(() => isChecked(el), 600)) return true;
+    } else if (!label || !isVisible(label)) {
+      return false;
+    }
+
+    // Some tenants only bind the handler to the visible label (or hide the
+    // native box with opacity:0 behind a custom styled label).
+    if (label && isVisible(label)) {
+      label.scrollIntoView({ block: "center" });
       label.click();
       if (await waitFor(() => isChecked(el), 600)) return true;
     }
@@ -508,36 +819,64 @@
   // (plus "Day" where the day is asked for). The empty pair is what renders as
   // "MM/YYYY".
   const DATE_PART_LABEL = /^(month|day|year)$/i;
+  const DATE_PART_ID_RE = /dateSection(Month|Day|Year)/i;
 
   function isDatePart(el) {
     if (!el || el.tagName !== "INPUT") return false;
-    if (DATE_PART_LABEL.test((el.getAttribute("aria-label") || "").trim())) return true;
+    const aria = (el.getAttribute("aria-label") || "").trim();
+    if (DATE_PART_LABEL.test(aria)) return true;
     const auto = el.getAttribute("data-automation-id") || "";
-    return /dateSection(Month|Day|Year)/i.test(auto) || el.getAttribute("role") === "spinbutton";
+    if (DATE_PART_ID_RE.test(auto) || DATE_PART_ID_RE.test(el.id || "")) return true;
+    if (el.getAttribute("role") === "spinbutton") return true;
+    const ph = (el.getAttribute("placeholder") || "").trim().toLowerCase();
+    return (
+      (ph === "mm" || ph === "dd" || ph === "yyyy") &&
+      !!el.closest('[data-automation-id="dateInputWrapper"], [data-automation-id="dateWidget"]')
+    );
+  }
+
+  function datePartKind(el) {
+    const blob = `${el.getAttribute("data-automation-id") || ""} ${el.id || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("placeholder") || ""}`;
+    if (/year|yyyy/i.test(blob)) return "year";
+    if (/day|\bdd\b/i.test(blob)) return "day";
+    return "month";
+  }
+
+  function formatDatePart(el, n) {
+    return datePartKind(el) === "year" ? String(n).padStart(4, "0") : String(n).padStart(2, "0");
+  }
+
+  function dateDisplayNode(el) {
+    const auto = el.getAttribute("data-automation-id") || "";
+    const m = auto.match(/(dateSection(?:Month|Day|Year))-input/i);
+    if (!m || !el.parentElement) return null;
+    return el.parentElement.querySelector(`[data-automation-id="${m[1]}-display"]`);
   }
 
   /**
-   * Write one part of a Workday date.
-   *
-   * Setting the value directly does not stick: the widget is a spinbutton and
-   * React re-renders from its own state. Setting it one short and pressing
-   * ArrowUp makes React do the increment itself, so the value it lands on is
-   * state it owns. This is the trick from job_app_filler (BSD-3-Clause).
+   * Read back the numeric value actually held by a Workday date spinbutton.
+   * Checks `el.value`, `aria-valuenow`, and any sibling `dateSection*-display`
+   * so a box whose visible display still says "MM" (or wrong digits like "02")
+   * is never misreported as filled.
    */
-  async function fillDatePart(el, value) {
-    const n = parseInt(String(value).trim(), 10);
-    if (!Number.isFinite(n)) return false;
-    try {
-      el.focus({ preventScroll: true });
-      setNativeValue(el, String(n - 1));
-      el.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "ArrowUp", code: "ArrowUp", bubbles: true })
-      );
-      el.click();
-    } catch (e) {
-      return false;
+  function readDatePartNum(el) {
+    const rawVal = (el.value || "").trim();
+    const valNum = /^\d+$/.test(rawVal) ? parseInt(rawVal, 10) : NaN;
+    const ariaNow = (el.getAttribute("aria-valuenow") || "").trim();
+    const ariaNum = /^\d+$/.test(ariaNow) ? parseInt(ariaNow, 10) : NaN;
+    const disp = dateDisplayNode(el);
+    if (disp) {
+      const dispText = (disp.innerText || disp.textContent || "").trim();
+      if (!/^\d+$/.test(dispText)) return NaN;
+      const dispNum = parseInt(dispText, 10);
+      if (Number.isFinite(valNum) && valNum !== dispNum) return NaN;
+      return dispNum;
     }
-    return valueHolds(el, (v) => parseInt(v, 10) === n);
+    if (Number.isFinite(valNum)) {
+      if (Number.isFinite(ariaNum) && ariaNum > 0 && ariaNum !== valNum) return NaN;
+      return valNum;
+    }
+    return Number.isFinite(ariaNum) && ariaNum > 0 ? ariaNum : NaN;
   }
 
   // How long a written value must survive before it counts. React reverts a
@@ -546,8 +885,135 @@
   const HOLD_MS = 250;
 
   async function valueHolds(el, test) {
-    if (!test(el.value)) return false;    await sleep(HOLD_MS);
+    if (!test(el.value)) return false;
+    await sleep(HOLD_MS);
     return el.isConnected && test(el.value);
+  }
+
+  async function datePartHolds(el, n) {
+    if (readDatePartNum(el) !== n) return false;
+    await sleep(HOLD_MS);
+    return el.isConnected && readDatePartNum(el) === n;
+  }
+
+  function dispatchSpinKey(el, key) {
+    const code = key === "ArrowUp" ? 38 : key === "ArrowDown" ? 40 : 0;
+    for (const type of ["keydown", "keyup"]) {
+      const ev = new KeyboardEvent(type, {
+        key,
+        code: key,
+        bubbles: true,
+        cancelable: true,
+      });
+      try {
+        Object.defineProperty(ev, "keyCode", { get: () => code });
+        Object.defineProperty(ev, "which", { get: () => code });
+      } catch (e) {
+        /* non-configurable in some engines */
+      }
+      el.dispatchEvent(ev);
+    }
+  }
+
+  async function typeDateDigits(el, formatted, n) {
+    el.focus({ preventScroll: true });
+    setNativeValue(el, "");
+    let acc = "";
+    for (const ch of formatted) {
+      if (readDatePartNum(el) === n) break;
+      if (document.activeElement !== el) el.focus({ preventScroll: true });
+      const keyCode = ch.charCodeAt(0);
+      const down = new KeyboardEvent("keydown", {
+        key: ch,
+        code: `Digit${ch}`,
+        bubbles: true,
+        cancelable: true,
+      });
+      try {
+        Object.defineProperty(down, "keyCode", { get: () => keyCode });
+        Object.defineProperty(down, "which", { get: () => keyCode });
+      } catch (e) { /* ignore */ }
+      el.dispatchEvent(down);
+      acc += ch;
+      setDomValueOnly(el, acc);
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: false,
+          inputType: "insertText",
+          data: ch,
+        })
+      );
+      const up = new KeyboardEvent("keyup", {
+        key: ch,
+        code: `Digit${ch}`,
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(up);
+      await sleep(30);
+    }
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.blur();
+  }
+
+  /**
+   * Write one part of a Workday date, trying each mechanism Workday tenants
+   * accept and verifying that the value survives React re-render (`datePartHolds`).
+   *
+   * 1. Spinbutton ArrowUp from `n - 1` without a prior `input` event (so React
+   *    neither rejects `"0"` nor auto-advances focus on `"11"` before ArrowUp),
+   *    followed by `click()` — the exact trick from job_app_filler (BSD-3-Clause).
+   * 2. Spinbutton ArrowDown from `n + 1` (covers Month/Day = 01 when a tenant
+   *    clamps `0` instead of incrementing `0 -> 1`).
+   * 3. MAIN-world React `onKeyDown` via react-bridge.js (`op: "date-spin"`).
+   * 4. Controlled native value write with zero-padded digits (`"01"` / `"2025"`).
+   * 5. Digit-by-digit keyboard entry for masked date inputs.
+   */
+  async function fillDatePart(el, value) {
+    const n = parseInt(String(value).trim(), 10);
+    if (!Number.isFinite(n)) return false;
+    const formatted = formatDatePart(el, n);
+
+    try {
+      el.scrollIntoView({ block: "center" });
+
+      // Strategy 1: DOM value = n - 1 (no input event) + ArrowUp + click.
+      el.focus({ preventScroll: true });
+      setDomValueOnly(el, String(n - 1));
+      dispatchSpinKey(el, "ArrowUp");
+      el.click();
+      if (await datePartHolds(el, n)) return true;
+
+      // Strategy 1b: ArrowDown from n + 1 (handles min=1 clamping on Month/Day=01).
+      el.focus({ preventScroll: true });
+      setDomValueOnly(el, String(n + 1));
+      dispatchSpinKey(el, "ArrowDown");
+      el.click();
+      if (await datePartHolds(el, n)) return true;
+
+      // Strategy 2: MAIN-world React onKeyDown (job_app_filler React-props path).
+      el.focus({ preventScroll: true });
+      if (viaBridge(el, { op: "date-spin", key: "ArrowUp", value: String(n - 1) }) === "ok") {
+        el.click();
+        if (await datePartHolds(el, n)) return true;
+      }
+
+      // Strategy 3: Controlled native write with padded digits + blur.
+      el.focus({ preventScroll: true });
+      setNativeValue(el, "");
+      setNativeValue(el, formatted);
+      el.click();
+      el.blur();
+      if (await datePartHolds(el, n)) return true;
+
+      // Strategy 4: Digit-by-digit keystrokes.
+      await typeDateDigits(el, formatted, n);
+      if (await datePartHolds(el, n)) return true;
+    } catch (e) {
+      return false;
+    }
+    return false;
   }
 
   /**
@@ -559,13 +1025,19 @@
    * recorded.
    */
   async function fillRadio(el) {
-    if (!isVisible(el) || el.disabled) return false;
+    if (el.disabled) return false;
     if (isChecked(el)) return true;
-    el.scrollIntoView({ block: "center" });
-    el.click();    if (await waitFor(() => isChecked(el), 600)) return true;
-
     const label = (el.labels && el.labels[0]) || el.closest("label");
-    if (label) {
+    if (isVisible(el)) {
+      el.scrollIntoView({ block: "center" });
+      el.click();
+      if (await waitFor(() => isChecked(el), 600)) return true;
+    } else if (!label || !isVisible(label)) {
+      return false;
+    }
+
+    if (label && isVisible(label)) {
+      label.scrollIntoView({ block: "center" });
       label.click();
       if (await waitFor(() => isChecked(el), 600)) return true;
     }
@@ -588,7 +1060,7 @@
   // Rows a listbox shows while it is still working. They are not answers, and
   // clicking one picks nothing.
   const TRANSIENT_OPTION =
-    /^(loading|searching|please wait|no (matching )?(results|items|options)|no results found|start typing|type to search|search)\b/;
+    /^(loading|searching|please wait|no (matching )?(results|items|options)|no results found|no matches( found)?|start typing|type to search|press enter|search)\b/;
 
   // How long to keep waiting for a menu that has not reacted to the typing at
   // all. Past this it is a static list that simply does not hold the answer,
@@ -757,7 +1229,7 @@
    * Each value is typed, matched and committed before the next one starts.
    */
   async function fillMultiselect(el, values) {
-    // Workday first: its prompts ignore typed text entirely.
+    // Workday first: its prompts ignore typed text or need Enter-to-search.
     const viaReact = await fillWorkdayPrompt(el, values);
     if (viaReact !== null) return viaReact > 0;
 
@@ -768,6 +1240,11 @@
     // waiting for one.
     let hasListbox = true;
     for (const value of values) {
+      if (alreadySelectedChip(el, value)) {
+        picked += 1;
+        continue;
+      }
+
       // The box is resolved against this widget every round. Taking the last
       // search box on the page — computed before the picker was even opened —
       // meant that whenever another control had one visible, every skill was
@@ -794,15 +1271,20 @@
         if (!ok && !anyOptionsVisible()) hasListbox = false;
       }
 
-      // ...otherwise commit the typed text with Enter, which is how a person
-      // adds a skill to a tag input: type it, press Enter, type the next one.
-      // Only where no menu is showing, though. With rows on screen Enter
-      // commits whichever one is highlighted — react-select's first row — so
-      // a value the menu does not hold would land as some other answer.
+      // ...otherwise press Enter. On a tag input Enter commits directly as a
+      // chip; on a search-on-Enter picker (Workday Skills without React props
+      // on the input) Enter fetches and opens the listbox, so if no chip
+      // appeared we check whether options arrived and pick from them.
+      // Only where no menu is showing before Enter: with rows already on
+      // screen Enter commits whichever row is highlighted ("Other").
       if (!ok && !anyOptionsVisible()) {
         pressEnter(box);
         await sleep(400);
         ok = chipCount(el) > before;
+        if (!ok && (await waitFor(() => anyOptionsVisible(), 1200))) {
+          hasListbox = true;
+          ok = await pickOpenOption(value, 2500);
+        }
       }
 
       if (ok) {
@@ -856,6 +1338,35 @@
   }
 
   /**
+   * Lever's Current location box (`#location-input` / `.location-input`) runs a
+   * typeahead into `.dropdown-results .dropdown-location` and stores the chosen
+   * place in a hidden `selectedLocation` input. Clicking a matching suggestion
+   * sets that hidden field; if no dropdown renders, keep the typed text.
+   */
+  async function fillLeverLocation(el, value) {
+    if (!fillText(el, value, true)) return false;
+    const scope = el.closest(".application-field, .application-question") || document;
+    const findItems = () =>
+      Array.from(scope.querySelectorAll(".dropdown-results .dropdown-location, .dropdown-location"))
+        .filter(isVisible);
+    const appeared = await waitFor(() => findItems().length > 0, 1200);
+    if (appeared) {
+      const items = findItems();
+      const texts = items.map((n) => n.innerText || n.textContent || "");
+      const city = String(value).split(",")[0].trim();
+      let idx = bestOptionIndex(texts, value, false);
+      if (idx < 0 && city) idx = bestOptionIndex(texts, city, false);
+      if (idx >= 0) {
+        items[idx].click();
+        await sleep(100);
+        return true;
+      }
+    }
+    el.dispatchEvent(new Event("blur", { bubbles: true }));
+    return el.value.length > 0;
+  }
+
+  /**
    * Apply every fill in order. `resumeFile` may be null — file fills are then
    * reported as failures so the widget can tell the user to attach it by hand.
    */
@@ -863,7 +1374,15 @@
     const applied = [];
     const failed = [];
 
-    for (const fill of fills) {
+    // Run file uploads last: Lever's resume input sits at the top of the form
+    // and triggers an async `/parseResume` request on change that can race with
+    // and overwrite fields we are still filling.
+    const ordered = [
+      ...fills.filter((f) => f.action !== "file"),
+      ...fills.filter((f) => f.action === "file"),
+    ];
+
+    for (const fill of ordered) {
       if (fill.action === "skip") continue;
       const el = elements.get(String(fill.idx));
       if (!el || !el.isConnected) {
@@ -875,16 +1394,13 @@
       try {
         switch (fill.action) {
           case "text":
-            // A Workday date part will not take a typed value, so the write is
-            // checked rather than assumed and redone through the spinbutton.
+            // A Workday date part will not take a plain typed value reliably,
+            // so `fillDatePart` tries spinbutton, React bridge, padded native,
+            // and digit-by-digit entry and verifies the result survives render.
             if (isDatePart(el)) {
               ok = await fillDatePart(el, fill.value);
-              // The typed fallback has to survive React's next render, not
-              // just read back on the line after it was written.
-              if (!ok) {
-                ok = fillText(el, fill.value) &&
-                  (await valueHolds(el, (v) => norm(v) === norm(fill.value)));
-              }
+            } else if (el.id === "location-input" || el.classList.contains("location-input")) {
+              ok = await fillLeverLocation(el, fill.value);
             } else {
               ok = fillText(el, fill.value);
             }

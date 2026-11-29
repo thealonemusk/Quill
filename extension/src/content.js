@@ -120,7 +120,8 @@
     if (!resolved.ok) {
       return {
         scraped: fields.length, filled: 0, low: 0, failed: 0, unresolved: [],
-        error: resolved.error, contextLost: !!resolved.contextLost,
+        error: resolved.error, httpStatus: resolved.httpStatus || 0,
+        contextLost: !!resolved.contextLost,
       };
     }
 
@@ -178,7 +179,8 @@
     return {
       scraped: 0, filled: 0, low: 0, failed: 0, frames: 0,
       unresolved: [], job_title: "", company: "", ats: "",
-      known_job: false, missingResume: false, resume: "", error: "", stage: null, contextLost: false,
+      known_job: false, missingResume: false, resume: "", error: "", httpStatus: 0,
+      stage: null, contextLost: false,
       failedLabels: [],
       busyFrames: 0,   // frames that were still filling from an earlier run
       unreported: 0,   // frames that said "starting" and never reported
@@ -203,7 +205,10 @@
     if (r.known_job) totals.known_job = true;
     if (r.needed_resume && !r.got_resume) totals.missingResume = true;
     if (r.got_resume) totals.resume = r.resume_tailored ? "tailored" : totals.resume || "default";
-    if (r.error && !totals.error) totals.error = r.error;
+    if (r.error && !totals.error) {
+      totals.error = r.error;
+      totals.httpStatus = r.httpStatus || 0;
+    }
     if (r.contextLost) totals.contextLost = true;
     // A gate in any frame is what the user has to act on first.
     if (r.stage && r.stage.stage !== "form" && !totals.stage) totals.stage = r.stage;
@@ -228,11 +233,21 @@
     }
 
     if (totals.error) {
-      TA.widget.message(
-        `Backend unreachable — start it with <b>python run.py</b>.<br><span style="opacity:.7">${esc(totals.error)}</span>`,
-        "err"
-      );
-      TA.widget.setBackend(false, totals.error);
+      const errText = String(totals.error);
+      const shortErr = errText.length > 240 ? `${errText.slice(0, 240)}…` : errText;
+      if (totals.httpStatus) {
+        TA.widget.message(
+          `Autofill failed (HTTP ${esc(totals.httpStatus)}).<br><span style="opacity:.7">${esc(shortErr)}</span>`,
+          "err"
+        );
+        TA.widget.setBackend(true, `HTTP ${totals.httpStatus}`);
+      } else {
+        TA.widget.message(
+          `Backend unreachable — start it with <b>python run.py</b>.<br><span style="opacity:.7">${esc(shortErr)}</span>`,
+          "err"
+        );
+        TA.widget.setBackend(false, shortErr);
+      }
       return;
     }
 
@@ -265,12 +280,14 @@
       // "click this one yourself" — they are outlined red on the page too.
       // The labels are scraped off the page, so they are escaped: a label is
       // page-controlled text, and this lands in innerHTML.
-      const names = totals.failedLabels
-        .map((l) => String(l))
+      const unique = [...new Set(totals.failedLabels.map((l) => String(l)))];
+      const shown = unique
+        .slice(0, 6)
         .map((l) => esc(l.length > 34 ? `${l.slice(0, 34)}…` : l))
         .join(", ");
+      const extra = unique.length > 6 ? ` (+${unique.length - 6} more)` : "";
       notes.push(
-        `Set by hand (outlined red): <b>${names || `${totals.failed} field(s)`}</b>.`
+        `Set by hand (outlined red): <b>${shown || `${totals.failed} field(s)`}</b>${extra}.`
       );
     }
     // A frame that never answered is named, not silently left out of the
@@ -336,7 +353,12 @@
     // Ask the other frames first so they ack while we fill our own.
     send({ type: "broadcast", message: { type: "TA_RUN_FRAME", opts: { ...(opts || {}), runId } } });
 
-    const mine = await runFrame(opts);
+    let mine;
+    try {
+      mine = await runFrame(opts);
+    } catch (e) {
+      mine = { ...EMPTY_REPORT, error: String(e && e.message ? e.message : e) };
+    }
     if (state.pending === pending) {
       merge(pending.totals, mine);
       pending.ownDone = true;
@@ -409,7 +431,13 @@
     state.busy = true;
     TA.widget.setBusy(true, "Filling section…");
     TA.widget.message("");
-    const totals = merge(blankTotals(), await runFrame({ overwrite: true, root: section }));
+    let result;
+    try {
+      result = await runFrame({ overwrite: true, root: section });
+    } catch (e) {
+      result = { ...EMPTY_REPORT, error: String(e && e.message ? e.message : e) };
+    }
+    const totals = merge(blankTotals(), result);
     finish(totals);
   }
 
@@ -466,6 +494,10 @@
     if (!message || !message.type) return;
 
     if (message.type === "TA_RUN" && isTop) {
+      if (!TA.widget.isMounted()) {
+        state.dismissed = false;
+        mountWidget(true);
+      }
       runAll(message.opts);
       sendResponse({ ok: true });
       return;

@@ -15,6 +15,9 @@
     .panel {
       position: fixed; right: 20px; bottom: 20px; z-index: 2147483647;
       width: 304px;
+      max-height: calc(100vh - 32px);
+      display: flex;
+      flex-direction: column;
       border-radius: 22px;
       overflow: hidden;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -22,9 +25,11 @@
       -webkit-font-smoothing: antialiased;
     }
     * { box-sizing: border-box; font-family: inherit; }
-    .panel.collapsed { width: auto; }
+    [hidden] { display: none !important; }
+    .panel.collapsed { width: auto; max-height: none; }
 
     .head {
+      flex: 0 0 auto;
       display: flex; align-items: center; gap: 8px;
       padding: 11px 12px; cursor: grab; user-select: none;
       border-bottom: 1px solid var(--border);
@@ -49,7 +54,12 @@
     }
     .icon-btn:hover { background: var(--surface-2); color: var(--text-primary); }
 
-    .body { padding: 12px; display: grid; gap: 10px; }
+    .body {
+      flex: 1 1 auto; min-height: 0;
+      overflow-y: auto; overscroll-behavior: contain;
+      padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .body > * { flex-shrink: 0; }
     .panel.collapsed .body { display: none; }
 
     .job { font-size: 12px; color: var(--text-secondary); }
@@ -61,7 +71,7 @@
     }
 
     .step {
-      justify-self: start; padding: 3px 8px; border-radius: 6px;
+      align-self: flex-start; padding: 3px 8px; border-radius: 6px;
       background: var(--surface-2); color: var(--text-secondary);
       font-size: 10.5px; font-weight: 600;
     }
@@ -109,7 +119,11 @@
     }
     .todo-item:hover { border-color: var(--warning); }
 
-    .msg { font-size: 11.5px; padding: 8px 10px; border-radius: 8px; }
+    .msg {
+      font-size: 11.5px; padding: 8px 10px; border-radius: 8px;
+      max-height: 140px; overflow-y: auto;
+      overflow-wrap: anywhere; word-break: break-word;
+    }
     .msg.err {
       background: var(--danger-bg); color: var(--danger);
       border: 1px solid var(--danger-border);
@@ -238,6 +252,8 @@
     el.toggle.addEventListener("click", () => {
       const collapsed = el.panel.classList.toggle("collapsed");
       el.toggle.textContent = collapsed ? "+" : "–";
+      el.toggle.title = collapsed ? "Expand" : "Collapse";
+      clampToViewport();
     });
     // Closing clears `host` too. Leaving it set meant `build` returned early
     // forever after, so Show could never bring the panel back, while every
@@ -247,6 +263,26 @@
       if (onClose) onClose();
     });
     makeDraggable();
+  }
+
+  // Keep the header (drag bar, minimize, close) reachable even after a tall
+  // error or todo list expands a dragged panel, or the window shrinks.
+  function clampToViewport() {
+    if (!el.panel) return;
+    if (!el.panel.style.top) {
+      el.panel.style.maxHeight = "";
+      return;
+    }
+    const vh = window.innerHeight || 600;
+    const vw = window.innerWidth || 800;
+    const rect = el.panel.getBoundingClientRect();
+    const top = Math.max(8, Math.min(vh - 48, rect.top));
+    const left = Math.max(4, Math.min(vw - 60, rect.left));
+    el.panel.style.top = `${top}px`;
+    el.panel.style.left = `${left}px`;
+    el.panel.style.maxHeight = el.panel.classList.contains("collapsed")
+      ? ""
+      : `${Math.max(120, vh - top - 12)}px`;
   }
 
   // Drag state lives here, and the window listeners are added once: the panel
@@ -268,13 +304,17 @@
     window.addEventListener("mousemove", (e) => {
       if (!dragging || !el.panel) return;
       const x = Math.max(4, Math.min(window.innerWidth - 60, originX + e.clientX - startX));
-      const y = Math.max(4, Math.min(window.innerHeight - 40, originY + e.clientY - startY));
+      const y = Math.max(8, Math.min(window.innerHeight - 48, originY + e.clientY - startY));
       el.panel.style.left = `${x}px`;
       el.panel.style.top = `${y}px`;
       el.panel.style.right = "auto";
       el.panel.style.bottom = "auto";
+      el.panel.style.maxHeight = el.panel.classList.contains("collapsed")
+        ? ""
+        : `${Math.max(120, window.innerHeight - y - 12)}px`;
     });
     window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("resize", clampToViewport);
   }
 
   TA.widget = {
@@ -356,6 +396,7 @@
         el.gate.hidden = true;
         el.gate.innerHTML = "";
       }
+      clampToViewport();
     },
 
     setBusy(busy, label) {
@@ -373,6 +414,7 @@
       el.nLow.textContent = low;
       el.nTodo.textContent = todo;
       el.fill.textContent = "Autofill";
+      clampToViewport();
     },
 
     showTodo(labels) {
@@ -386,6 +428,7 @@
         btn.addEventListener("click", () => this.onTodoClick && this.onTodoClick(label));
         el.todo.appendChild(btn);
       });
+      clampToViewport();
     },
 
     message(text, kind) {
@@ -393,6 +436,7 @@
       el.msg.hidden = !text;
       el.msg.className = `msg ${kind || "info"}`;
       el.msg.innerHTML = text || "";
+      clampToViewport();
     },
 
     setAppliedLabel(text) {

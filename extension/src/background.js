@@ -14,6 +14,26 @@ async function apiBase() {
   return (stored.apiBase || DEFAULT_API).replace(/\/+$/, "");
 }
 
+function formatDetail(detail, fallback) {
+  let text = "";
+  if (typeof detail === "string") {
+    text = detail;
+  } else if (Array.isArray(detail)) {
+    text = detail
+      .map((item) => (item && typeof item === "object" ? item.msg || JSON.stringify(item) : String(item)))
+      .filter(Boolean)
+      .join("; ");
+  } else if (detail && typeof detail === "object") {
+    try {
+      text = JSON.stringify(detail);
+    } catch (e) {
+      text = String(detail);
+    }
+  }
+  text = (text || fallback || "request failed").replace(/\s+/g, " ").trim();
+  return text.length > 240 ? `${text.slice(0, 240)}…` : text;
+}
+
 async function call(path, options) {
   const base = await apiBase();
   const controller = new AbortController();
@@ -28,11 +48,11 @@ async function call(path, options) {
       let detail = `HTTP ${response.status}`;
       try {
         const body = await response.json();
-        if (body && body.detail) detail = body.detail;
+        if (body && body.detail != null) detail = formatDetail(body.detail, detail);
       } catch (e) {
         /* non-JSON error body */
       }
-      return { ok: false, error: detail };
+      return { ok: false, error: detail, httpStatus: response.status };
     }
     return { ok: true, data: await response.json() };
   } catch (e) {
@@ -67,6 +87,7 @@ async function getResume(url, tabUrl) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
+    try {
     switch (message.type) {
       case "ping":
         sendResponse(await call("/api/autofill/ping"));
@@ -124,7 +145,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const jd = stored[key];
         // Same site only: a description remembered from another employer's
         // posting in this tab must not tailor this one's resume.
-        const sameSite = jd && sender.tab && new URL(jd.url).hostname === new URL(sender.tab.url).hostname;
+        let sameSite = false;
+        try {
+          sameSite = !!(jd && jd.url && sender.tab && sender.tab.url &&
+            new URL(jd.url).hostname === new URL(sender.tab.url).hostname);
+        } catch (e) {
+          sameSite = false;
+        }
         // And recent: an hour-old posting on the same site may be another job.
         const fresh = jd && Date.now() - (jd.at || 0) < 60 * 60 * 1000;
         sendResponse({ ok: true, data: sameSite && fresh ? jd : null });
@@ -200,6 +227,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       default:
         sendResponse({ ok: false, error: `unknown message ${message.type}` });
     }
+    } catch (e) {
+      sendResponse({ ok: false, error: String(e && e.message ? e.message : e) });
+    }
   })();
   return true; // keep the channel open for the async reply
 });
@@ -209,6 +239,7 @@ chrome.commands.onCommand.addListener(async (command) => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || tab.id == null) return;
   try {
+    await chrome.tabs.sendMessage(tab.id, { type: "TA_SHOW" }, { frameId: 0 });
     await chrome.tabs.sendMessage(tab.id, { type: "TA_RUN", opts: {} }, { frameId: 0 });
   } catch (e) {
     /* no content script on this page */

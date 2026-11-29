@@ -41,15 +41,37 @@ def _has_word(text: str, *words: str) -> bool:
     )
 
 
+_MONTH_NAMES = {
+    "jan": "01", "january": "01",
+    "feb": "02", "february": "02",
+    "mar": "03", "march": "03",
+    "apr": "04", "april": "04",
+    "may": "05",
+    "jun": "06", "june": "06",
+    "jul": "07", "july": "07",
+    "aug": "08", "august": "08",
+    "sep": "09", "sept": "09", "september": "09",
+    "oct": "10", "october": "10",
+    "nov": "11", "november": "11",
+    "dec": "12", "december": "12",
+}
+
+
 def _split_month_year(value: str) -> Tuple[str, str]:
-    """'01/2025' -> ('01', '2025'); 'Present' -> ('', '')."""
+    """'01/2025' / 'Jan 2025' / '2025-01-15' -> ('01', '2025'); 'Present' -> ('', '')."""
     raw = (value or "").strip()
     m = re.match(r"^(\d{1,2})\s*[/-]\s*(\d{4})$", raw)
     if m:
         return m.group(1).zfill(2), m.group(2)
-    m = re.match(r"^(\d{4})\s*[/-]\s*(\d{1,2})$", raw)
+    m = re.match(r"^(\d{4})\s*[/-]\s*(\d{1,2})(?:\s*[/-]\s*\d{1,2})?$", raw)
     if m:
         return m.group(2).zfill(2), m.group(1)
+    m = re.match(r"^(\d{1,2})\s*[/-]\s*\d{1,2}\s*[/-]\s*(\d{4})$", raw)
+    if m:
+        return m.group(1).zfill(2), m.group(2)
+    m = re.match(r"^([a-zA-Z]+)\.?\s+(\d{4})$", raw)
+    if m and m.group(1).lower() in _MONTH_NAMES:
+        return _MONTH_NAMES[m.group(1).lower()], m.group(2)
     m = re.search(r"\b(\d{4})\b", raw)
     if m:
         return "", m.group(1)
@@ -140,10 +162,12 @@ def _website_value(profile: ApplicantProfile, label: str, index: int) -> str:
 def _education_value(edu: Education, label: str, gpa: str) -> str:
     n = _norm(label)
     from_ctx = _has_word(n, "from", "start") or "first year" in n
-    to_ctx = _has_word(n, "to", "end") or "last year" in n or "graduat" in n
+    to_ctx = _has_word(n, "to", "end") or "last year" in n or "graduat" in n or "expected" in n
 
-    if "year" in n and not any(x in n for x in ("field", "study")):
-        return edu.end_year if to_ctx else (edu.start_year if from_ctx else edu.end_year)
+    if ("month" in n or "year" in n) and not any(x in n for x in ("field", "study")):
+        source = edu.end_year if to_ctx else (edu.start_year if from_ctx else edu.end_year)
+        month, year = _split_month_year(source)
+        return month if "month" in n else (year or source)
     if any(x in n for x in ("school", "university", "college", "institution")):
         return edu.school
     if any(x in n for x in ("field of study", "major", "discipline", "specialization", "specialisation")):
