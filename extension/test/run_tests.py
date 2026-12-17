@@ -3417,6 +3417,229 @@ async def run_workday_my_info_and_current_work() -> None:
         await browser.close()
 
 
+WORKDAY_SKILLS_BUGFIXES_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div data-automation-id="formField-skillsPrompt">
+    <label id="sk-lbl">Skills</label>
+    <ul data-automation-id="selectedItemList">
+      <li><div data-automation-id="selectedItem">Python</div></li>
+      <li><div data-automation-id="selectedItem">React Native</div></li>
+    </ul>
+    <div id="skills-wrap" data-automation-id="multiselectInputContainer">
+      <div data-automation-id="multiSelectContainer" aria-labelledby="sk-lbl">
+        <input id="sk-inp" role="combobox" data-automation-id="searchBox" placeholder="Search">
+      </div>
+    </div>
+  </div>
+  <script>
+    var TAX = {
+      java: [
+        { label: 'Java (Programming Language)', text: 'Java (Programming Language)' },
+        { label: 'JavaScript', text: 'JavaScript' }
+      ],
+      docker: [
+        { label: 'Docker', text: 'Docker' }
+      ],
+      react: [
+        { label: 'React', text: 'React' },
+        { label: 'React Native', text: 'React Native' }
+      ]
+    };
+    window.__inputValues = [];
+    window.__rowClicks = {};
+    window.__assocMode = 'owned';
+    var list = document.querySelector('[data-automation-id="selectedItemList"]');
+    var inp = document.getElementById('sk-inp');
+    var popup = null;
+
+    inp.addEventListener('input', function () {
+      window.__inputValues.push(inp.value);
+    });
+
+    function toggleChipDelayed(label, checked) {
+      setTimeout(function () {
+        var existing = [...list.querySelectorAll('li')].find(li => li.textContent.trim() === label);
+        if (!checked) { if (existing) existing.remove(); return; }
+        if (existing) return;
+        var li = document.createElement('li');
+        var d = document.createElement('div');
+        d.setAttribute('data-automation-id', 'selectedItem');
+        d.textContent = label;
+        li.appendChild(d);
+        list.appendChild(li);
+      }, 1050);
+    }
+
+    window.renderPopup = function (rows, assocId) {
+      if (!popup) {
+        popup = document.createElement('div');
+        popup.setAttribute('data-automation-widget', 'wd-popup');
+        document.body.appendChild(popup);
+      }
+      popup.setAttribute('data-associated-widget', assocId || (window.__assocMode === 'owned' ? 'skills-wrap' : 'wd-synth-999'));
+      popup.innerHTML = '';
+      rows.forEach(function (item) {
+        var mi = document.createElement('div');
+        mi.setAttribute('data-automation-id', 'menuItem');
+        mi.setAttribute('role', 'option');
+        // Real Workday structure: checkboxPanel WRAPS input[type="checkbox"]
+        // and menuItem does NOT set aria-selected.
+        var panel = document.createElement('div');
+        panel.setAttribute('data-automation-id', 'checkboxPanel');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        panel.appendChild(cb);
+        var opt = document.createElement('div');
+        opt.setAttribute('data-automation-id', 'promptOption');
+        opt.setAttribute('data-automation-label', item.label);
+        opt.textContent = item.text;
+        function flip() {
+          window.__rowClicks[item.label] = (window.__rowClicks[item.label] || 0) + 1;
+          cb.checked = !cb.checked;
+          toggleChipDelayed(item.label, cb.checked);
+        }
+        panel.addEventListener('click', function (e) { e.stopPropagation(); flip(); });
+        opt.addEventListener('click', function () { flip(); });
+        mi.append(panel, opt);
+        popup.appendChild(mi);
+      });
+    };
+
+    window.resetPopup = function () {
+      if (popup) { popup.remove(); popup = null; }
+    };
+
+    inp['__reactFiber$Quill'] = { tag: 5 };
+    inp['__reactProps$Quill'] = {
+      onKeyDown: function (e) {
+        // Tab does nothing; only Enter searches.
+        if (!e || e.key !== 'Enter') return;
+        var q = (inp.value || '').trim().toLowerCase();
+        setTimeout(function () {
+          window.renderPopup(TAX[q] || [{ label: 'No Items.', text: 'No Items.' }]);
+        }, 200);
+      }
+    };
+    document.addEventListener('keydown', function (e) {
+      if (e.target === inp) inp['__reactProps$Quill'].onKeyDown(e);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_workday_skills_bugfixes() -> None:
+    """Regression suite for all 6 Skills bugs: stale popup, unowned taxonomy, nested checkboxPanel, empty-input race, skill cap, false green."""
+    from playwright.async_api import async_playwright
+    from backend.applier.profile import ApplicantProfile
+    from backend.applier.sections import skill_list
+
+    print("\nWorkday skills bugfixes — stale popup, unowned taxonomy, checkboxPanel, input race, cap, false green")
+
+    # Bug 5: skill_list capped at 20 instead of crawling through 60 skills.
+    many = ", ".join(f"Skill{i}" for i in range(1, 46))
+    check("skill_list caps at 20 skills", len(skill_list(ApplicantProfile(skills=many))), 20)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(WORKDAY_SKILLS_BUGFIXES_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        # Bugs 1, 3, 4, 6a:
+        # - Pre-open stale owned popup ("Accounting", "Marketing") so Tab sees stale rows;
+        #   Enter fallback must still run!
+        # - checkboxPanel wraps input[type="checkbox"] with 1050ms delayed chip and no aria-selected;
+        #   must NOT double-click/untick!
+        # - Pre-existing "React Native" must NOT suppress "React"!
+        # - No mid-loop "" input event between skills!
+        res1 = await page.evaluate(
+            """async () => {
+                 window.__assocMode = 'owned';
+                 window.__inputValues = [];
+                 window.__rowClicks = {};
+                 window.renderPopup([{ label: 'Accounting', text: 'Accounting' }, { label: 'Marketing', text: 'Marketing' }], 'skills-wrap');
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Java',
+                      values: ['Java', 'Docker', 'React'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   clicks: window.__rowClicks,
+                   inputs: window.__inputValues,
+                   finalInput: document.getElementById('sk-inp').value,
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("stale owned popup did not block Enter + React Native did not skip React",
+              res1["chips"],
+              ["Python", "React Native", "Java (Programming Language)", "Docker", "React"])
+        check("nested checkboxPanel clicked exactly once per skill (no untick)",
+              res1["clicks"],
+              {"Java (Programming Language)": 1, "Docker": 1, "React": 1})
+        # Input sequence should have no "" between Java, Docker, React — only one "" at the very end.
+        mid_inputs = res1["inputs"][:-1]
+        check("no mid-loop empty input events between skills", "" in mid_inputs, False)
+        check("search box cleared once after loop", res1["finalInput"], "")
+        check("skills applied", res1["applied"], 1)
+
+        # Bug 2: freshly opened unowned popup (synthetic data-associated-widget)
+        # must still match Workday taxonomy prefix "Java (Programming Language)".
+        page2 = await browser.new_page()
+        page2.on("pageerror", lambda e: errors.append(str(e)))
+        await page2.set_content(WORKDAY_SKILLS_BUGFIXES_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page2.add_script_tag(path=str(EXT / "src" / name))
+        res2 = await page2.evaluate(
+            """async () => {
+                 window.__assocMode = 'unowned';
+                 window.resetPopup();
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Java',
+                      values: ['Java'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("fresh unowned popup still commits taxonomy label Java (Programming Language)",
+              "Java (Programming Language)" in res2["chips"], True)
+        check("unowned taxonomy commit applied", res2["applied"], 1)
+
+        # Bug 6b: pre-existing "Python" + missing "Cobol" must report failed (not false green).
+        res3 = await page2.evaluate(
+            """async () => {
+                 window.__assocMode = 'owned';
+                 window.resetPopup();
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Python',
+                      values: ['Python', 'Cobol'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return { applied: res.applied.length, failed: res.failed.length };
+               }"""
+        )
+        check("0 new skills added with pre-existing chip is not false green", res3["applied"], 0)
+        check("0 new skills added reports failure", res3["failed"], 1)
+        check("no page errors", errors, [])
+        await browser.close()
+
+
 async def main() -> None:
     install_test_db()
     await run_unit()
@@ -3442,6 +3665,7 @@ async def main() -> None:
     await run_workday_skills_hardening()
     await run_workday_my_experience_sections()
     await run_workday_my_info_and_current_work()
+    await run_workday_skills_bugfixes()
     if "--integration" in sys.argv:
         await run_real_extension_worlds()
         await run_integration()
