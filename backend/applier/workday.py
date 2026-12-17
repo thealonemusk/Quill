@@ -13,7 +13,7 @@ from backend.applier.creds import workday_credentials
 from backend.applier.workday_creds import (
     credentials_for, mark_used, signup_url, tenant_of,
 )
-from backend.applier.fields import resolve_value
+from backend.applier.fields import is_skip_field, resolve_value
 from backend.applier.filler import (
     application_succeeded,
     captcha_present,
@@ -501,8 +501,13 @@ async def _typeahead(page: Page, automation_id: str, value: str) -> bool:
             for i in range(min(await opt.count(), 60)):
                 item = opt.nth(i)
                 try:
-                    if await item.is_visible():
-                        rows.append((item, ((await item.inner_text()) or "").strip()))
+                    if not await item.is_visible():
+                        continue
+                    if await item.evaluate(
+                        'e => !!e.closest(\'.iti__country-list, [data-automation-id="selectedItemList"]\')'
+                    ):
+                        continue
+                    rows.append((item, ((await item.inner_text()) or "").strip()))
                 except Exception:
                     continue
             choice = pick_option([text for _, text in rows], value)
@@ -630,8 +635,13 @@ async def _pick_option(page: Page, desired: str) -> bool:
     for i in range(count):
         item = opt.nth(i)
         try:
-            if await item.is_visible():
-                rows.append((item, ((await item.inner_text()) or "").strip()))
+            if not await item.is_visible():
+                continue
+            if await item.evaluate(
+                'e => !!e.closest(\'.iti__country-list, [data-automation-id="selectedItemList"]\')'
+            ):
+                continue
+            rows.append((item, ((await item.inner_text()) or "").strip()))
         except Exception:
             continue
     choice = pick_option([text for _, text in rows], desired or "") if rows else None
@@ -660,9 +670,7 @@ async def _fill_form_blocks(page: Page, profile: ApplicantProfile, job_title: st
                 label = ((await lab.first.inner_text()) or "").strip()
             if not label:
                 label = ((await wrap.inner_text()) or "").split("\n")[0].strip()
-            desired = resolve_value(profile, label, job_title, company)
-            if not desired:
-                continue
+            wrap_auto = (await wrap.get_attribute("data-automation-id")) or ""
             widget = wrap.locator(
                 '[data-automation-id="multiSelectContainer"], '
                 '[aria-haspopup="listbox"], [aria-haspopup="true"], [role="combobox"], '
@@ -671,6 +679,13 @@ async def _fill_form_blocks(page: Page, profile: ApplicantProfile, job_title: st
             if not await widget.count():
                 continue
             el = widget.first
+            el_name = (await el.get_attribute("name")) or ""
+            el_auto = (await el.get_attribute("data-automation-id")) or wrap_auto
+            if is_skip_field(label, el_name, (await el.get_attribute("autocomplete")) or "", el_auto):
+                continue
+            desired = resolve_value(profile, label, job_title, company)
+            if not desired:
+                continue
             current = ((await wrap.inner_text()) or "").lower()
             already = (
                 "india" in current
@@ -685,6 +700,11 @@ async def _fill_form_blocks(page: Page, profile: ApplicantProfile, job_title: st
             tag = (await el.evaluate("e => (e.tagName || '').toLowerCase()")) or ""
             itype = (await el.get_attribute("type") or "").lower()
             if tag in {"input", "textarea"} and itype not in {"checkbox", "radio", "button", "submit"}:
+                try:
+                    if await el.is_disabled() or (await el.input_value()).strip():
+                        continue
+                except Exception:
+                    pass
                 if await _type_value(el, desired):
                     filled += 1
                 continue
@@ -693,7 +713,8 @@ async def _fill_form_blocks(page: Page, profile: ApplicantProfile, job_title: st
             search = page.locator('[data-automation-id="searchBox"], input[placeholder*="Search" i]')
             if await _visible(search):
                 await _type_value(search.last, desired)
-                await page.wait_for_timeout(400)
+                await search.last.press("Enter")
+                await page.wait_for_timeout(450)
             picked = await _pick_option(page, desired)
             if not picked and "hear" in label.lower():
                 for opt_name in ("Company Website", "Internet", "Job Board", "LinkedIn"):

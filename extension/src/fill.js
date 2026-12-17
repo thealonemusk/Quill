@@ -29,7 +29,31 @@
   const SEARCH_BOX_SELECTOR =
     '[data-automation-id="searchBox"], input[placeholder*="Search" i], input[role="combobox"], .select__input input, input[id*="react-select"]';
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let cancelRequested = false;
+  const sleepWaiters = new Set();
+
+  const sleep = (ms) => {
+    if (cancelRequested) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(id);
+        sleepWaiters.delete(done);
+        resolve();
+      };
+      const id = setTimeout(done, ms);
+      sleepWaiters.add(done);
+    });
+  };
+
+  TA.resetCancel = () => {
+    cancelRequested = false;
+  };
+  TA.cancelFill = () => {
+    cancelRequested = true;
+    for (const wake of Array.from(sleepWaiters)) wake();
+    sleepWaiters.clear();
+  };
+  TA.isCancelled = () => cancelRequested;
 
   const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
 
@@ -320,7 +344,7 @@
 
   async function waitFor(test, timeoutMs) {
     const deadline = Date.now() + (timeoutMs || 800);
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !cancelRequested) {
       try {
         if (test()) return true;
       } catch (e) {
@@ -364,6 +388,7 @@
         "id",
         "data-uxi-widget-id",
         "data-uxi-element-id",
+        "data-uxi-multiselect-id",
         "aria-controls",
         "aria-owns",
       ]) {
@@ -380,7 +405,7 @@
     }
     if (container && container.querySelectorAll) {
       for (const child of container.querySelectorAll(
-        "input, [data-uxi-widget-id], [data-uxi-element-id], [aria-controls], [aria-owns]"
+        "input, [data-uxi-widget-id], [data-uxi-element-id], [data-uxi-multiselect-id], [aria-controls], [aria-owns]"
       )) {
         addIds(child);
       }
@@ -388,25 +413,41 @@
     return Array.from(new Set(raw));
   }
 
+  function isSelectedItemList(node) {
+    if (!node || !node.getAttribute) return false;
+    return (
+      node.getAttribute("data-automation-id") === "selectedItemList" ||
+      !!(node.closest && node.closest('[data-automation-id="selectedItemList"]'))
+    );
+  }
+
   /**
    * The popup holding this widget's options.
    *
-   * Tied by `data-associated-widget` (or `aria-controls`/`aria-owns`), so a
-   * second picker open elsewhere on the page cannot supply the rows this one
-   * gets clicked from.
+   * Tied by `data-associated-widget`, `data-uxi-multiselect-id`, or
+   * `aria-controls`/`aria-owns`, so a second picker open elsewhere on the page
+   * cannot supply the rows this one gets clicked from. Never treats the
+   * widget's own `selectedItemList` (which also carries role="listbox" and
+   * child promptOption nodes on live Workday tenants) as a search popup.
    */
   function workdayPopup(container) {
     const ids = collectWidgetIds(container);
-    const popups = Array.from(document.querySelectorAll(WD_POPUP)).filter(isVisible);
+    const popups = Array.from(document.querySelectorAll(WD_POPUP)).filter(
+      (p) => isVisible(p) && !isSelectedItemList(p)
+    );
 
     for (const id of ids) {
+      const escId = CSS.escape(id);
       let own = null;
       try {
         own = popups.find(
           (p) =>
             p.getAttribute("data-associated-widget") === id ||
+            p.getAttribute("data-uxi-multiselect-id") === id ||
             p.id === id ||
-            p.querySelector(`[data-associated-widget="${CSS.escape(id)}"]`)
+            p.querySelector(
+              `[data-associated-widget="${escId}"], [data-uxi-multiselect-id="${escId}"]`
+            )
         );
       } catch (e) {
         own = null;
@@ -415,13 +456,22 @@
 
       // Direct aria-controls / aria-owns / data-associated-widget lookup when
       // a tenant renders the listbox without `data-automation-widget="wd-popup"`.
+      // Never adopt the widget container itself (or its selectedItemList).
       const byId = document.getElementById(id);
-      if (byId && isVisible(byId) && workdayOptionNodes(byId).length) {
+      if (
+        byId &&
+        byId !== container &&
+        !byId.contains(container) &&
+        !container.contains(byId) &&
+        !isSelectedItemList(byId) &&
+        isVisible(byId) &&
+        workdayOptionNodes(byId).length
+      ) {
         return { popup: byId, owned: true };
       }
       try {
-        const assoc = document.querySelector(`[data-associated-widget="${CSS.escape(id)}"]`);
-        if (assoc && isVisible(assoc) && workdayOptionNodes(assoc).length) {
+        const assoc = document.querySelector(`[data-associated-widget="${escId}"]`);
+        if (assoc && !isSelectedItemList(assoc) && isVisible(assoc) && workdayOptionNodes(assoc).length) {
           return { popup: assoc, owned: true };
         }
       } catch (e) {
@@ -429,12 +479,13 @@
       }
     }
 
-    // In-scope listbox rendered inside the widget's own formField wrapper.
+    // In-scope listbox rendered inside the widget's own formField wrapper
+    // (explicitly skipping selectedItemList, which holds already-picked chips).
     const scope = workdayScope(container);
     if (scope) {
       const local = Array.from(
         scope.querySelectorAll('[role="listbox"], [data-automation-id="activeListContainer"]')
-      ).find((n) => isVisible(n) && workdayOptionNodes(n).length);
+      ).find((n) => !isSelectedItemList(n) && isVisible(n) && workdayOptionNodes(n).length);
       if (local) return { popup: local, owned: true };
     }
 
@@ -448,7 +499,10 @@
 
   function workdayOptionNodes(scope) {
     const raw = Array.from(scope.querySelectorAll(WD_OPTION)).filter(
-      (r) => isVisible(r) && !r.closest(".iti__country-list")
+      (r) =>
+        isVisible(r) &&
+        !r.closest(".iti__country-list") &&
+        !r.closest('[data-automation-id="selectedItemList"]')
     );
     // Prefer leaf promptOption nodes over an outer role="option" wrapper so we
     // never duplicate the same row twice in the scan.
@@ -465,7 +519,9 @@
 
   function snapshotPopups() {
     const snap = new Map();
-    for (const p of Array.from(document.querySelectorAll(WD_POPUP)).filter(isVisible)) {
+    for (const p of Array.from(document.querySelectorAll(WD_POPUP)).filter(
+      (n) => isVisible(n) && !isSelectedItemList(n)
+    )) {
       const sig = workdayOptionNodes(p)
         .map((r) => norm(optionText(r)))
         .join("|");
@@ -497,7 +553,7 @@
     let previous = null;
     let emptySteady = 0;
 
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !cancelRequested) {
       const { popup, owned } = workdayPopup(container);
       const rows = popup ? workdayOptionNodes(popup) : [];
       const texts = rows.map((r) => norm(optionText(r)));
@@ -583,10 +639,12 @@
   function chipMatchesValue(chipText, target) {
     if (!chipText || !target) return false;
     if (chipText === target) return true;
-    // Workday taxonomy chips often append a parenthetical qualifier
-    // ("Java (Programming Language)") or a trailing remove glyph ("×").
+    // Workday taxonomy chips append a parenthetical qualifier
+    // ("Java (Programming Language)"), put an acronym in parens
+    // ("Structured Query Language (SQL)"), or include a remove glyph ("×").
     // Do NOT use startsWithWord — "React Native" must not suppress "React".
     if (chipText.startsWith(`${target} (`)) return true;
+    if (chipText.includes(`(${target})`)) return true;
     if (chipText === `${target} ×` || chipText === `${target} x`) return true;
     return false;
   }
@@ -621,31 +679,59 @@
 
   function rowSelectionState(row) {
     const menuItem = row.closest('[data-automation-id="menuItem"], [role="option"]');
+    const leaf =
+      row.closest('[data-automation-id="promptLeafNode"]') ||
+      (menuItem && menuItem.querySelector('[data-automation-id="promptLeafNode"]'));
     // Query input[type="checkbox"] separately from checkboxPanel: in Workday's
-    // DOM checkboxPanel wraps the <input>, so a combined selector returns the
-    // outer <div> whose `.checked` is undefined and hides the real state.
+    // DOM checkboxPanel can either wrap the <input> or be the <input> itself.
     const inputBox =
       (menuItem && menuItem.querySelector('input[type="checkbox"]')) ||
       row.querySelector('input[type="checkbox"]');
+    const checkboxWrap =
+      (menuItem && menuItem.querySelector('[data-automation-id="checkbox"]')) ||
+      row.querySelector('[data-automation-id="checkbox"]');
     const panelBox =
       (menuItem && menuItem.querySelector('[data-automation-id="checkboxPanel"]')) ||
       row.querySelector('[data-automation-id="checkboxPanel"]');
     const box = inputBox || panelBox;
-    const isMarked = (n) =>
-      !!(
-        n &&
-        (n.checked ||
-          n.getAttribute("aria-checked") === "true" ||
-          n.getAttribute("data-automation-checked") === "true")
-      );
-    const selected = () =>
-      !!(
+    const isCheckedValue = (v) => /^(true|checked)$/i.test((v || "").trim());
+    // Live Workday multiselect rows set aria-selected="true" on the FIRST
+    // (keyboard-highlighted) option even while its checkbox is unchecked
+    // (aria-label="Caching not checked", data-automationcheckboxchecked="false",
+    // data-uxi-multiselectlistitem-isselected="false"). When any checkbox or
+    // explicit checked-state attribute exists, trust ONLY that — never
+    // menuItem[aria-selected="true"], or row #1 is skipped without clicking.
+    const hasCheckboxMeta = !!(
+      inputBox ||
+      checkboxWrap ||
+      panelBox ||
+      (leaf &&
+        (leaf.hasAttribute("data-automation-checked") ||
+          leaf.hasAttribute("data-uxi-multiselectlistitem-isselected")))
+    );
+    const selected = () => {
+      if (hasCheckboxMeta) {
+        return !!(
+          (inputBox &&
+            (inputBox.checked || inputBox.getAttribute("aria-checked") === "true")) ||
+          (checkboxWrap &&
+            isCheckedValue(checkboxWrap.getAttribute("data-automationcheckboxchecked"))) ||
+          (leaf &&
+            (leaf.getAttribute("data-uxi-multiselectlistitem-isselected") === "true" ||
+              isCheckedValue(leaf.getAttribute("data-automation-checked")))) ||
+          (panelBox &&
+            panelBox !== inputBox &&
+            (panelBox.getAttribute("aria-checked") === "true" ||
+              isCheckedValue(panelBox.getAttribute("data-automation-checked"))))
+        );
+      }
+      const ariaLabel = (menuItem && menuItem.getAttribute("aria-label")) || "";
+      if (/\bnot checked\b/i.test(ariaLabel)) return false;
+      return !!(
         (menuItem && menuItem.getAttribute("aria-selected") === "true") ||
-        row.getAttribute("aria-selected") === "true" ||
-        isMarked(inputBox) ||
-        isMarked(panelBox) ||
-        isMarked(row)
+        row.getAttribute("aria-selected") === "true"
       );
+    };
     return { menuItem, box, selected };
   }
 
@@ -708,6 +794,7 @@
     let already = 0;
 
     for (const value of values) {
+      if (cancelRequested) break;
       if (alreadySelectedChip(container, value)) {
         already += 1;
         trace.push({ value, skipped: "already selected", landed: true });
@@ -755,7 +842,7 @@
             const i = pickWorkdayOptionIndex(texts, value, owned, fresh);
             step.picked = i;
             const row = i >= 0 ? rows[i] : null;
-            if (row) {
+            if (row && !cancelRequested) {
               const rowText = optionText(row) || value;
               step.clicked = norm(rowText).slice(0, 60);
               ok = await clickWorkdayRow(row, () => landed(rowText) || landed(value));
@@ -764,6 +851,8 @@
           if (ok && mode === "auto") mode = "tab";
         }
       }
+
+      if (cancelRequested) break;
 
       // Workday Skills searchBox fallback: type via native setter (triggers
       // React onChange) + press Enter once (real DOM Enter when React fiber
@@ -802,7 +891,7 @@
           const i = pickWorkdayOptionIndex(texts, value, owned, fresh);
           step.picked = i;
           const row = i >= 0 ? rows[i] : null;
-          if (row) {
+          if (row && !cancelRequested) {
             const rowText = optionText(row) || value;
             step.clicked = norm(rowText).slice(0, 60);
             ok = await clickWorkdayRow(row, () => landed(rowText) || landed(value));
@@ -859,7 +948,8 @@
     if (el.disabled) return false;
     if (isChecked(el)) return true;
     const label = (el.labels && el.labels[0]) || el.closest("label");
-    const panel = el.closest('[data-automation-id="checkboxPanel"]');
+    const panel =
+      el.closest('[data-automation-id="checkboxPanel"], [data-automation-id="checkbox"]');
     if (isVisible(el)) {
       el.scrollIntoView({ block: "center" });
       el.click();
@@ -1041,6 +1131,7 @@
   async function fillDatePart(el, value) {
     const n = parseInt(String(value).trim(), 10);
     if (!Number.isFinite(n)) return false;
+    if (readDatePartNum(el) === n) return true;
     const formatted = formatDatePart(el, n);
 
     try {
@@ -1121,7 +1212,10 @@
    */
   function visibleOptions() {
     return Array.from(document.querySelectorAll(OPTION_SELECTOR)).filter(
-      (o) => isVisible(o) && !o.closest(".iti__country-list")
+      (o) =>
+        isVisible(o) &&
+        !o.closest(".iti__country-list") &&
+        !o.closest('[data-automation-id="selectedItemList"]')
     );
   }
 
@@ -1162,9 +1256,9 @@
     let entryKey = null;
     let previous = null;
 
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !cancelRequested) {
       const options = visibleOptions();
-      const texts = options.map((o) => norm(o.innerText || o.textContent));
+      const texts = options.map((o) => norm(optionText(o)));
       const key = optionKey(texts);
       if (entryKey === null) entryKey = key;
 
@@ -1299,7 +1393,7 @@
 
     // Up to 2 levels: handles Workday's cascading "How Did You Hear About Us?"
     // where clicking category #1 (e.g. "Job Board") opens a sub-list.
-    for (let depth = 0; depth < 2; depth += 1) {
+    for (let depth = 0; depth < 2 && !cancelRequested; depth += 1) {
       if (!(await waitFor(() => realOptions().length > 0, 2200))) break;
       const rows = realOptions();
       const first = rows[0];
@@ -1313,7 +1407,13 @@
       }
       // If a sub-list replaced the rows, loop once more to click its first option.
       const nextSig = realOptions().map((r) => norm(optionText(r))).join("|");
-      if (!nextSig || nextSig === sigBefore) break;
+      if (!nextSig || nextSig === sigBefore) {
+        if (container && first.isConnected && (await clickWorkdayRow(first, committed))) {
+          await sleep(150);
+          return true;
+        }
+        break;
+      }
     }
 
     closeListbox();
@@ -1339,14 +1439,17 @@
     // A single-value Workday prompt — Degree, Field of Study, Source, phone
     // country code — commits the same React way as the Skills picker.
     for (const candidate of candidates) {
+      if (cancelRequested) break;
       const viaReact = await fillWorkdayPrompt(el, [candidate]);
       if (viaReact === null) break;         // not a Workday prompt
       if (viaReact > 0) return true;
     }
+    if (cancelRequested) return false;
 
     if (!(await openWidget(el))) return false;
 
     for (const candidate of candidates) {
+      if (cancelRequested) break;
       const search = searchBoxFor(el);
       if (search) {
         fillText(search, candidate, true);
@@ -1363,6 +1466,8 @@
       if (!searchBoxFor(el)) await openWidget(el);
     }
 
+    const leftoverSearch = searchBoxFor(el);
+    if (leftoverSearch && leftoverSearch.value) fillText(leftoverSearch, "", true);
     closeListbox();
     await sleep(150);
     return false;
@@ -1385,6 +1490,7 @@
     // waiting for one.
     let hasListbox = true;
     for (const value of values) {
+      if (cancelRequested) break;
       if (alreadySelectedChip(el, value)) {
         already += 1;
         continue;
@@ -1448,21 +1554,221 @@
     return needed === 0 ? already > 0 : added > 0;
   }
 
-  /** Put the resume bytes into a file input the way a file picker would. */
-  function fillFile(el, file) {
+  const NON_RESUME_UPLOAD_RE =
+    /cover[\s_-]*letter|transcript|portfolio|photo|headshot|avatar|writing[\s_-]*sample|work[\s_-]*sample/i;
+  const RESUME_CONTAINER_SELECTOR = [
+    '[data-automation-id="resumeSection"]',
+    '[data-automation-id*="resume" i]',
+    '[data-automation-id="attachments"]',
+    '[data-automation-id="formField-attachments"]',
+    '[data-automation-id*="file-upload" i]',
+    '[data-automation-id*="fileUpload" i]',
+    '[class*="dropzone" i]',
+    '[class*="drop-zone" i]',
+    '[class*="resume" i]',
+    '[id*="resume" i]',
+    '[data-field="resume"]',
+  ].join(", ");
+
+  function isNonResumeZone(node) {
+    if (!node || !node.getAttribute) return false;
+    const heading = node.querySelector("label, legend, h2, h3, h4, [data-automation-id$='label']");
+    const blob = [
+      node.id || "",
+      node.getAttribute("data-automation-id") || "",
+      node.getAttribute("aria-label") || "",
+      heading ? heading.innerText || heading.textContent || "" : "",
+    ].join(" ");
+    return NON_RESUME_UPLOAD_RE.test(blob) && !/\b(resume|cv)\b/i.test(blob);
+  }
+
+  function isResumeFileInput(inp) {
+    if (!inp || inp.disabled) return false;
+    const blob = [
+      inp.name || "",
+      inp.id || "",
+      inp.getAttribute("aria-label") || "",
+      inp.getAttribute("data-automation-id") || "",
+    ].join(" ");
+    if (NON_RESUME_UPLOAD_RE.test(blob) && !/\b(resume|cv)\b/i.test(blob)) return false;
+    const wrap = inp.closest(RESUME_CONTAINER_SELECTOR) || inp.closest('.field, .form-field, fieldset, [data-automation-id*="formField"]');
+    if (wrap && isNonResumeZone(wrap)) return false;
+    return true;
+  }
+
+  function isResumeDeleteButton(btn, insideUploadItem) {
+    if (!btn || !isVisible(btn) || btn.disabled) return false;
+    const auto = (btn.getAttribute("data-automation-id") || "").toLowerCase();
+    if (auto === "panel-set-delete-button") return false;
+    if (
+      !insideUploadItem &&
+      btn.closest(
+        '[data-automation-id^="workExperience-"], [data-automation-id^="education-"],' +
+          ' [data-automation-id^="language-"], [data-automation-id^="website"]'
+      )
+    ) {
+      return false;
+    }
+    if (auto === "delete-file") return true;
+    const text = norm(btn.innerText || btn.textContent || "");
+    const aria = norm(btn.getAttribute("aria-label") || "");
+    const title = norm(btn.getAttribute("title") || "");
+    const combined = `${text} ${aria} ${title}`.trim();
+    if (/\b(experience|education|language|website|account|application|cover\s*letter)\b/i.test(combined)) {
+      return false;
+    }
+    if (insideUploadItem) {
+      return (
+        /\b(delete|remove|clear)\b/i.test(combined) ||
+        /^[×✕x]$/i.test((btn.innerText || btn.textContent || "").trim()) ||
+        /delete|remove/i.test(`${btn.className || ""} ${btn.getAttribute("data-testid") || ""}`)
+      );
+    }
+    return (
+      /^(delete|remove|clear)$/i.test(text) ||
+      /^(delete|remove|clear)$/i.test(aria) ||
+      /\b(delete|remove|clear)\s+(file|resume|cv|attachment|document)\b/i.test(combined) ||
+      (/^(delete|remove)\b/i.test(aria) && /\.(pdf|docx?|rtf|txt)\b/i.test(aria))
+    );
+  }
+
+  function resumeContainerFor(el) {
+    if (!el || !el.closest) return null;
+    return (
+      el.closest('[data-automation-id="resumeSection"], [data-automation-id*="resume" i], [data-automation-id="attachments"], [data-automation-id="formField-attachments"]') ||
+      el.closest(RESUME_CONTAINER_SELECTOR) ||
+      el.closest('.field, .form-field, fieldset, [data-automation-id*="formField"]')
+    );
+  }
+
+  function findResumeDeleteButtons(scope) {
+    const root = scope && scope.querySelectorAll ? scope : document;
+    const out = [];
+    const seen = new Set();
+    const pushIfNew = (btn) => {
+      if (!btn || seen.has(btn)) return;
+      seen.add(btn);
+      out.push(btn);
+    };
+
+    // 1. Workday's explicit uploaded-file cards (`file-upload-item`).
+    const items = Array.from(root.querySelectorAll('[data-automation-id="file-upload-item"]'));
+    for (const item of items) {
+      if (!isVisible(item)) continue;
+      const zone = item.closest(RESUME_CONTAINER_SELECTOR) || item.closest('[data-automation-id*="formField"], fieldset, .field, .form-field');
+      if (zone && isNonResumeZone(zone)) continue;
+      const explicit = item.querySelector('[data-automation-id="delete-file"]');
+      if (explicit && isResumeDeleteButton(explicit, true)) {
+        pushIfNew(explicit);
+        continue;
+      }
+      for (const btn of item.querySelectorAll('button, [role="button"], a')) {
+        if (isResumeDeleteButton(btn, true)) {
+          pushIfNew(btn);
+          break;
+        }
+      }
+    }
+    if (out.length) return out;
+
+    // 2. Generic ATS remove/delete buttons inside resume upload containers.
+    const containers =
+      root !== document && root.matches && root.matches(RESUME_CONTAINER_SELECTOR)
+        ? [root]
+        : Array.from(root.querySelectorAll(RESUME_CONTAINER_SELECTOR));
+    const searchRoots = containers.length ? containers : root !== document ? [root] : [];
+    for (const box of searchRoots) {
+      if (isNonResumeZone(box)) continue;
+      for (const btn of box.querySelectorAll('button, [role="button"], a')) {
+        if (isResumeDeleteButton(btn, false)) pushIfNew(btn);
+      }
+    }
+    return out;
+  }
+
+  async function clearExistingResumes(scope) {
+    let deleted = 0;
+    for (let round = 0; round < 10; round += 1) {
+      if (cancelRequested) break;
+      const buttons = findResumeDeleteButtons(scope);
+      if (!buttons.length) break;
+      const btn = buttons[0];
+      const item = btn.closest('[data-automation-id="file-upload-item"]');
+      try {
+        btn.scrollIntoView({ block: "center" });
+      } catch (e) { /* ignore */ }
+      btn.click();
+      deleted += 1;
+      await waitFor(
+        () => !btn.isConnected || !isVisible(btn) || (item && (!item.isConnected || !isVisible(item))),
+        2000
+      );
+      await sleep(200);
+    }
+    return deleted;
+  }
+
+  function findResumeFileInput(scope) {
+    const roots = scope && scope !== document && scope.isConnected ? [scope, document] : [document];
+    for (const root of roots) {
+      const inputs = Array.from(root.querySelectorAll('input[type="file"]'));
+      const hit = inputs.find(isResumeFileInput);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  TA.hasUploadedResume = function hasUploadedResume(root) {
+    return findResumeDeleteButtons(root || document).length > 0;
+  };
+
+  TA.replaceUploadedResume = async function replaceUploadedResume(root, file) {
+    if (!file) return false;
+    const scope = root && root.querySelectorAll ? root : document;
+    const deleted = await clearExistingResumes(scope);
+    if (!deleted || cancelRequested) return false;
+    await waitFor(() => !!findResumeFileInput(scope), 2500);
+    const input = findResumeFileInput(scope);
+    if (!input) return false;
+    return fillFile(input, file, true);
+  };
+
+  /**
+   * Put the resume bytes into a file input the way a file picker would.
+   * When an old resume is already uploaded alongside this input, delete it
+   * first so the new resume replaces it instead of duplicating or getting rejected.
+   */
+  async function fillFile(el, file, skipClear) {
     if (!file) return false;
     try {
+      const container = resumeContainerFor(el);
+      if (!skipClear) {
+        const scope = container || document;
+        const deleted = await clearExistingResumes(scope);
+        if (cancelRequested) return false;
+        if (deleted && !el.isConnected) {
+          await waitFor(() => !!findResumeFileInput(container || document), 2500);
+        }
+      }
+      const target = el.isConnected ? el : findResumeFileInput(container || document);
+      if (!target) return false;
+
+      // Clear first so uploading a replacement with the same filename still fires `change`.
+      try {
+        target.value = "";
+      } catch (e) { /* some browsers forbid programmatic clear on file inputs */ }
+
       const dt = new DataTransfer();
       dt.items.add(file);
-      el.files = dt.files;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      target.files = dt.files;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      target.dispatchEvent(new Event("change", { bubbles: true }));
       // Some boards listen for a drop on the dropzone rather than on the input.
-      const zone = el.closest('[class*="dropzone" i], [class*="drop-zone" i], [data-automation-id*="attachment" i]');
+      const zone = target.closest('[class*="dropzone" i], [class*="drop-zone" i], [data-automation-id*="attachment" i]');
       if (zone) {
         zone.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
       }
-      return el.files && el.files.length > 0;
+      return target.files && target.files.length > 0;
     } catch (e) {
       return false;
     }
@@ -1529,6 +1835,7 @@
     ];
 
     for (const fill of ordered) {
+      if (cancelRequested) break;
       if (fill.action === "skip") continue;
       const el = elements.get(String(fill.idx));
       if (!el || !el.isConnected) {
@@ -1553,7 +1860,7 @@
             break;
           case "select":
             ok = fillSelect(el, fill.value);
-            if (!ok) ok = await fillCombobox(el, comboCandidates(fill), !!fill.pick_first);
+            if (!ok && !cancelRequested) ok = await fillCombobox(el, comboCandidates(fill), !!fill.pick_first);
             break;
           case "combobox":
             ok = await fillCombobox(el, comboCandidates(fill), !!fill.pick_first);
@@ -1568,7 +1875,7 @@
             ok = await fillRadio(el);
             break;
           case "file":
-            ok = fillFile(el, resumeFile);
+            ok = await fillFile(el, resumeFile);
             break;
           default:
             ok = false;
@@ -1580,15 +1887,18 @@
       if (ok) {
         TA.mark(el, fill.confidence === "low" ? "low" : "ok");
         applied.push(fill);
+      } else if (cancelRequested) {
+        break;
       } else {
         TA.mark(el, "fail");
         failed.push({ ...fill, why: "could not set" });
       }
       if (onProgress) onProgress(applied.length, failed.length);
+      if (cancelRequested) break;
       await sleep(fill.action === "combobox" || fill.action === "select" || fill.action === "multiselect" ? 60 : 25);
     }
 
-    return { applied, failed };
+    return { applied, failed, stopped: cancelRequested };
   };
 
   // Repeating sections start collapsed behind an Add button. Each kind is
@@ -1746,11 +2056,12 @@
   TA.expandSections = async function expandSections(needed) {
     let added = 0;
     for (const [kind, want] of Object.entries(needed || {})) {
+      if (cancelRequested) break;
       const spec = SECTION_SPECS[kind];
       if (!spec || !want) continue;
       let have = countEntries(spec, kind);
       let guard = 0;
-      while (have < want && guard < want + 2) {
+      while (have < want && guard < want + 2 && !cancelRequested) {
         guard += 1;
         const button = addButtonFor(spec);
         if (!button) break;

@@ -237,7 +237,7 @@ def section_value(
     return ""
 
 
-def skill_list(profile: ApplicantProfile, limit: int = 20) -> List[str]:
+def skill_list(profile: ApplicantProfile, limit: int = 60) -> List[str]:
     """
     Individual skills for a multi-select widget.
 

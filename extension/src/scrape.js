@@ -596,7 +596,7 @@
           .filter((n, _, all) => !all.some((other) => other !== n && n.contains(other)))
           .map((n) => clean(n.innerText || n.textContent || ""))
           .filter(Boolean);
-        return items.join(", ").slice(0, 120);
+        return items.join(", ").slice(0, 2000);
       }
     }
     const text = clean(el.innerText || el.textContent || el.value || "");
@@ -735,8 +735,9 @@
     const pushedWidgets = new Set();
     for (const el of widgets) {
       if (el.matches("input, textarea, select")) continue; // handled natively below
-      // Workday wraps multiSelectContainer inside multiselectInputContainer;
-      // keep the inner container rather than pushing both as duplicate fields.
+      // Workday nests multiSelectContainer and multiselectInputContainer in
+      // either order depending on tenant; keep only one widget per picker.
+      if (Array.from(pushedWidgets).some((w) => w.contains(el))) continue;
       if (
         el.getAttribute("data-automation-id") === "multiselectInputContainer" &&
         el.querySelector('[data-automation-id="multiSelectContainer"]')

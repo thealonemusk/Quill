@@ -102,6 +102,15 @@ async def main() -> None:
         check("Workday footer labelled Submit is not 'Next'", await submitted(), False)
         check("_click_next reports it did not move", moved, False)
 
+        moved_generic = await filler.click_next(page)
+        check("filler.click_next refuses Workday Submit footer", await submitted(), False)
+        check("filler.click_next reports it did not move", moved_generic, False)
+
+        await load(GUARD + '<form><input type=email><button data-test="apply-button" type=submit>Submit Application</button></form>')
+        clicked_fallback = await filler.click_apply(page)
+        check("click_apply fallback refuses submit control", await submitted(), False)
+        check("click_apply fallback reports false", clicked_fallback, False)
+
         print("\nFinishing a filled form, with every flag asking to submit")
         await load(FILLED_FORM)
         profile = ApplicantProfile(auto_submit=True)

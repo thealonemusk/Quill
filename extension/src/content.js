@@ -97,6 +97,7 @@
   }
 
   async function runFrame(opts) {
+    if (TA.resetCancel) TA.resetCancel();
     // `opts.root` scopes the run to one section the user pointed at. Section
     // runs never expand the Add-an-entry blocks: the user chose a region, and
     // opening new ones underneath it would be filling what they did not pick.
@@ -112,13 +113,21 @@
     if (stage.stage !== "form") {
       return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
     }
-    if (!fields.length && (root || !TA.hasExpandableSections || !TA.hasExpandableSections())) {
+    const hasExistingResume = !!(TA.hasUploadedResume && TA.hasUploadedResume(root || document));
+    if (
+      !fields.length &&
+      !hasExistingResume &&
+      (root || !TA.hasExpandableSections || !TA.hasExpandableSections())
+    ) {
       return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
     }
 
     TA.injectStyles();
 
     let resolved = await resolveFields(fields, opts);
+    if (TA.isCancelled && TA.isCancelled()) {
+      return { scraped: fields.length, filled: 0, low: 0, failed: 0, unresolved: [], stopped: true };
+    }
     if (!resolved.ok) {
       return {
         scraped: fields.length, filled: 0, low: 0, failed: 0, unresolved: [],
@@ -131,31 +140,60 @@
     // and Websites behind Add buttons — there is nothing to fill until they are
     // opened. Open as many entries as the profile can fill, then look again.
     const added = root ? 0 : await TA.expandSections(resolved.data.sections_needed);
+    if (TA.isCancelled && TA.isCancelled()) {
+      return { scraped: fields.length, filled: 0, low: 0, failed: 0, unresolved: [], stopped: true };
+    }
     if (added) {
       ({ fields, elements } = TA.scrape(root));
       state.fields = fields;
       state.elements = elements;
       const again = await resolveFields(fields, opts);
+      if (TA.isCancelled && TA.isCancelled()) {
+        return { scraped: fields.length, filled: 0, low: 0, failed: 0, unresolved: [], stopped: true };
+      }
       if (again.ok) resolved = again;
     }
-    if (!fields.length) return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
+    if (!fields.length && !hasExistingResume) return { scraped: 0, filled: 0, low: 0, failed: 0, unresolved: [], stage };
 
     const data = resolved.data;
     state.lastResolve = data;
 
     let resumeFile = null;
     let resumeTailored = false;
-    if (data.fills.some((f) => f.action === "file")) {
+    const needsFileFill = data.fills.some((f) => f.action === "file");
+    const hasHiddenResume = !needsFileFill && TA.hasUploadedResume && TA.hasUploadedResume(root || document);
+    if (needsFileFill || hasHiddenResume) {
       // The URL picks this job's tailored PDF when one exists.
       const resume = await send({ type: "resume", url: location.href });
+      if (TA.isCancelled && TA.isCancelled()) {
+        return { scraped: fields.length, filled: 0, low: 0, failed: 0, unresolved: [], stopped: true };
+      }
       if (resume.ok) {
         resumeFile = TA.base64ToFile(resume.data.b64, resume.data.filename, resume.data.mime);
         resumeTailored = !!resume.data.tailored;
       }
     }
 
-    const { applied, failed } = await TA.applyFills(data.fills, elements, resumeFile);
-    const first = TA.markTodo(data.unresolved, fields, elements);
+    const { applied, failed, stopped } = await TA.applyFills(data.fills, elements, resumeFile);
+    let wasStopped = !!stopped || !!(TA.isCancelled && TA.isCancelled());
+
+    // Some portals hide/unmount the <input type="file"> while an old resume is
+    // attached; delete the uploaded resume and attach the new one after texts.
+    if (hasHiddenResume && !wasStopped) {
+      if (resumeFile && TA.replaceUploadedResume) {
+        const replaced = await TA.replaceUploadedResume(root || document, resumeFile);
+        wasStopped = wasStopped || !!(TA.isCancelled && TA.isCancelled());
+        if (replaced) {
+          applied.push({ action: "file", key: "resume", label: "Resume", confidence: "high" });
+        } else if (!wasStopped) {
+          failed.push({ action: "file", key: "resume", label: "Resume", why: "could not replace" });
+        }
+      } else if (!resumeFile) {
+        failed.push({ action: "file", key: "resume", label: "Resume", why: "no resume on file" });
+      }
+    }
+
+    const first = wasStopped ? null : TA.markTodo(data.unresolved, fields, elements);
     if (first && isTop) first.scrollIntoView({ block: "center", behavior: "smooth" });
 
     return {
@@ -170,9 +208,10 @@
       ats: data.ats,
       known_job: data.known_job,
       has_resume: data.has_resume,
-      needed_resume: data.fills.some((f) => f.action === "file"),
+      needed_resume: needsFileFill || hasHiddenResume,
       got_resume: !!resumeFile,
       resume_tailored: resumeTailored,
+      stopped: wasStopped,
     };
   }
 
@@ -187,6 +226,7 @@
       failedLabels: [],
       busyFrames: 0,   // frames that were still filling from an earlier run
       unreported: 0,   // frames that said "starting" and never reported
+      stopped: false,
     };
   }
 
@@ -200,6 +240,7 @@
     totals.low += r.low || 0;
     totals.failed += r.failed || 0;
     totals.frames += 1;
+    if (r.stopped) totals.stopped = true;
     if (r.unresolved && r.unresolved.length) totals.unresolved.push(...r.unresolved);
     if (r.failedLabels && r.failedLabels.length) totals.failedLabels.push(...r.failedLabels);
     if (!totals.job_title && r.job_title) totals.job_title = r.job_title;
@@ -274,7 +315,8 @@
     TA.widget.setAppliedLabel(totals.known_job ? "Mark applied" : "Track + applied");
 
     const notes = [];
-    if (totals.scraped === 0) notes.push("No form fields found on this page.");
+    if (totals.stopped) notes.push("Stopped filling.");
+    if (totals.scraped === 0 && !totals.stopped) notes.push("No form fields found on this page.");
     if (totals.missingResume) notes.push("No resume on file — attach it by hand.");
     if (totals.resume === "tailored") notes.push("Attached the resume tailored for this job.");
     if (totals.resume === "default") notes.push("Attached your default resume — none tailored for this job.");
@@ -496,6 +538,12 @@
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || !message.type) return;
 
+    if (message.type === "TA_STOP") {
+      if (TA.cancelFill) TA.cancelFill();
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (message.type === "TA_RUN" && isTop) {
       if (!TA.widget.isMounted()) {
         state.dismissed = false;
@@ -716,6 +764,13 @@
     }
   }
 
+  function stopFilling() {
+    if (!state.busy) return;
+    if (TA.cancelFill) TA.cancelFill();
+    if (TA.widget && TA.widget.setStopping) TA.widget.setStopping();
+    send({ type: "broadcast", message: { type: "TA_STOP" } });
+  }
+
   /**
    * Click a portal's own gate button (Workday's "Apply Manually" / "Apply"),
    * then wait for the form it opens and refresh the panel. Never touches a
@@ -727,7 +782,7 @@
       TA.widget.message("That button is gone — reload the page.", "err");
       return;
     }
-    TA.widget.setBusy(true, "Opening…");
+    TA.widget.setBusy(true, "Opening…", false);
     el.click();
 
     // Workday swaps the whole page in; poll rather than guess a delay.
@@ -782,6 +837,7 @@
     if (!force && !TA.looksLikeApplication()) return;
     const fresh = TA.widget.mount({
       onFill: () => runAll({ overwrite: false }),
+      onStop: stopFilling,
       onFillSection: pickAndFill,
       onRefill: () => runAll({ overwrite: true }),
       onApplied: markApplied,
@@ -824,10 +880,28 @@
   function watch() {
     let timer = null;
     let announced = false;
+    let routeTimer = null;
+
+    const stopWatching = () => {
+      clearTimeout(timer);
+      observer.disconnect();
+      if (routeTimer !== null) {
+        clearInterval(routeTimer);
+        routeTimer = null;
+      }
+    };
 
     const check = () => {
+      if (!contextAlive()) {
+        stopWatching();
+        return;
+      }
       clearTimeout(timer);
       timer = setTimeout(() => {
+        if (!contextAlive()) {
+          stopWatching();
+          return;
+        }
         if (isTop) {
           rememberDescription();
           mountWidget(false);
@@ -849,7 +923,11 @@
     // SPA route changes: Workday's wizard steps and Glassdoor's modal replace
     // the whole form without a page load.
     let href = location.href;
-    setInterval(() => {
+    routeTimer = setInterval(() => {
+      if (!contextAlive()) {
+        stopWatching();
+        return;
+      }
       if (location.href !== href) {
         href = location.href;
         announced = false;

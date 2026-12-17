@@ -178,7 +178,7 @@ def _phone_value(profile: ApplicantProfile, field: ScrapedField, desired: str) -
         return desired or "Mobile"
     if "country" in blob or "dialing" in blob or "isd" in blob:
         return profile.phone_country_code or profile.phone_country
-    if "extension" in blob or blob.strip().endswith(" ext"):
+    if "extension" in blob or re.search(r"\bext\.?\b", blob):
         return ""
     if desired and desired not in {profile.phone, profile.phone_e164()}:
         return desired
@@ -285,6 +285,23 @@ def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str,
     return Fill(**base, action="text", value=desired, key=key)
 
 
+def _skill_already_present(skill: str, existing: set[str]) -> bool:
+    """Match exact skill or Workday's parenthetical form, e.g. 'C (Programming Language)' / '... (SQL)'."""
+    s = skill.strip().lower()
+    if not s:
+        return False
+    if s in existing:
+        return True
+    for item in existing:
+        base = re.sub(r"\s*\([^)]*\)", "", item).strip()
+        if base == s:
+            return True
+        for paren in re.findall(r"\(([^)]+)\)", item):
+            if paren.strip() == s:
+                return True
+    return False
+
+
 def _resolve_one(
     profile: ApplicantProfile,
     field: ScrapedField,
@@ -310,14 +327,23 @@ def _resolve_one(
         skills = skill_list(profile)
         if skills:
             existing = {s.strip().lower() for s in re.split(r"[,;\n]+", field.value or "") if s.strip()}
-            remaining = skills if overwrite else [s for s in skills if s.lower() not in existing]
+            remaining = skills if overwrite else [s for s in skills if not _skill_already_present(s, existing)]
             if not remaining:
                 return Fill(**base, action="skip", reason="already filled")
             return Fill(**base, action="multiselect", value=remaining[0], values=remaining,
                         key="skills", confidence="low")
 
+    # Text inputs and textareas are always replaced with the profile's current
+    # values (e.g. overwriting stale text from "Use My Last Application"),
+    # while dropdowns/selects stay untouched unless overwrite=True.
+    is_textual = (
+        field.tag in {"input", "textarea"}
+        and ftype not in {"checkbox", "radio", "file", "select-one"}
+        and field.role != "combobox"
+        and not field.options
+    )
     already_set = bool((field.value or "").strip())
-    if already_set and not overwrite and ftype != "checkbox":
+    if already_set and not overwrite and ftype != "checkbox" and not is_textual:
         return Fill(**base, action="skip", reason="already filled")
 
     # A field inside a repeating block answers for *that* entry — "Company" in
@@ -347,7 +373,15 @@ def _resolve_one(
             desired = value_for_key(profile, name_key, job_title, company)
             key = name_key
 
-    if ftype in {"tel", "phone"} or "phone" in f"{label} {field.name}".lower():
+    is_phone_field = (
+        ftype not in {"checkbox", "radio"}
+        and (
+            ftype in {"tel", "phone"}
+            or key in {"phone", "phone_device_type", "phone_country"}
+            or (not label.strip() and "phone" in (field.name or "").lower())
+        )
+    )
+    if is_phone_field:
         desired = _phone_value(profile, field, desired)
         key = key or "phone"
 

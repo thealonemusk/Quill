@@ -191,6 +191,41 @@ def _locator(scope: Page | FrameLocator, selector: str):
 
 
 async def upload_resume(scope: Page | FrameLocator, resume: Path, page: Optional[Page] = None) -> bool:
+    # Delete any pre-uploaded Workday resume (e.g. from "Use My Last Application")
+    # before attaching the fresh/tailored one. Skip cover-letter upload items.
+    for _ in range(5):
+        del_btns = _locator(
+            scope,
+            '[data-automation-id="file-upload-item"] [data-automation-id="delete-file"]',
+        )
+        try:
+            n_del = await del_btns.count()
+        except Exception:
+            break
+        clicked_del = False
+        for i in range(n_del):
+            btn = del_btns.nth(i)
+            try:
+                if not await btn.is_visible():
+                    continue
+                is_cover = await btn.evaluate(
+                    """el => {
+                         const wrap = el.closest('[data-automation-id*="formField"], fieldset, [data-automation-id*="resume" i], [data-automation-id*="attachment" i]');
+                         const txt = ((wrap && wrap.innerText) || '').toLowerCase();
+                         return /cover\\s*letter|transcript|portfolio/.test(txt) && !/resume|\\bcv\\b/.test(txt);
+                       }"""
+                )
+                if is_cover:
+                    continue
+                await btn.click(timeout=2000)
+                await asyncio.sleep(0.35)
+                clicked_del = True
+                break
+            except Exception:
+                continue
+        if not clicked_del:
+            break
+
     # Greenhouse-style Attach button opens a file chooser.
     host = page or (scope if isinstance(scope, Page) else None)
     if host is not None:
@@ -307,7 +342,9 @@ async def _open_options(scope, deadline_sec: float = 2.5) -> List[str]:
             try:
                 if not await el.is_visible():
                     continue
-                if await el.evaluate("e => !!e.closest('.iti__country-list')"):
+                if await el.evaluate(
+                    'e => !!e.closest(\'.iti__country-list, [data-automation-id="selectedItemList"]\')'
+                ):
                     continue
                 texts.append(((await el.inner_text()) or "").strip())
             except Exception:
@@ -330,6 +367,10 @@ async def _click_option(scope, choice: str) -> bool:
         el = menu.nth(i)
         try:
             if not await el.is_visible():
+                continue
+            if await el.evaluate(
+                'e => !!e.closest(\'.iti__country-list, [data-automation-id="selectedItemList"]\')'
+            ):
                 continue
             if ((await el.inner_text()) or "").strip() != choice:
                 continue
@@ -619,11 +660,12 @@ async def fill_form(
             continue
 
         desired = resolve_value(profile, label, job_title, company)
-        if ftype in {"tel", "phone"} or "phone" in (label + name).lower():
-            if not desired:
-                desired = profile.phone_e164() or profile.phone_national()
-            elif desired.startswith("+") and "country" in label.lower():
-                desired = profile.phone_country
+        if ftype in {"tel", "phone"} and not desired and "extension" not in (label + " " + name).lower():
+            desired = profile.phone_e164() or profile.phone_national()
+        if desired and desired.startswith("+") and "country" in label.lower() and "phone" in (label + " " + name).lower():
+            desired = profile.phone_country
+        if ftype not in {"checkbox", "radio"} and "extension" in label.lower() and "phone" in (label + " " + name).lower():
+            desired = ""
 
         if ftype == "date" and desired and not desired[:1].isdigit():
             desired = profile.available_date_iso()
@@ -759,6 +801,10 @@ async def click_apply(page: Page) -> bool:
     loc = page.locator('[data-automation-id="adventureButton"], a[href*="/apply"], button[data-test="apply-button"]')
     try:
         if await loc.count() and await loc.first.is_visible():
+            text = await control_text(loc.first)
+            if reads_as_submit(text) or await is_submit_control(loc.first):
+                logger.info(f"Refusing to click {text[:60]!r}: it submits the application")
+                return False
             await loc.first.click(timeout=2500)
             await page.wait_for_timeout(800)
             return True
@@ -771,6 +817,10 @@ async def click_next(scope: Page | FrameLocator) -> bool:
     wd = _locator(scope, '[data-automation-id="bottom-navigation-next-button"], [data-automation-id="pageFooterNextButton"]')
     try:
         if await wd.count() and await wd.first.is_visible():
+            text = await control_text(wd.first)
+            if reads_as_submit(text):
+                logger.info("Workday footer button reads as Submit — stopping for review")
+                return False
             await wd.first.click(timeout=3000)
             return True
     except Exception:

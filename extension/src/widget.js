@@ -92,6 +92,11 @@
       border: 1px solid var(--border);
     }
     .btn.ghost:hover:not(:disabled) { background: var(--surface-3); }
+    .btn.danger {
+      background: var(--danger-bg); color: var(--danger);
+      border: 1px solid var(--danger-border);
+    }
+    .btn.danger:hover:not(:disabled) { filter: brightness(0.95); }
     .row { display: flex; gap: 6px; }
     .row .btn { flex: 1; }
 
@@ -156,6 +161,7 @@
         <div class="job" data-job></div>
         <div class="step" data-step hidden></div>
         <button class="btn primary" data-fill>Autofill</button>
+        <button class="btn danger" data-stop hidden>Stop filling</button>
         <button class="btn ghost" data-fill-section title="Fill only one part of this form">Fill a section</button>
         <button class="btn ghost" data-tailor title="Tailor your resume to this job's description. Select the description first if it isn't found.">Tailor resume</button>
         <div class="actions" data-actions-gate hidden></div>
@@ -177,9 +183,21 @@
     </div>
   `;
 
+  function runtimeUrl(path) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id && chrome.runtime.getURL) {
+        return chrome.runtime.getURL(path);
+      }
+    } catch (e) {
+    /* extension context invalidated after reload */
+    }
+    return "";
+  }
+
   let tokenCss = "";
-  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getURL) {
-    fetch(chrome.runtime.getURL("tokens.css"))
+  const tokensUrl = runtimeUrl("tokens.css");
+  if (tokensUrl) {
+    fetch(tokensUrl)
       .then((res) => res.text())
       .then((css) => {
         tokenCss = css;
@@ -219,8 +237,9 @@
     const wrap = document.createElement("div");
     wrap.innerHTML = HTML;
     const mark = wrap.querySelector(".bolt");
-    if (mark && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getURL) {
-      mark.src = chrome.runtime.getURL("icons/icon32.png");
+    const iconUrl = mark ? runtimeUrl("icons/icon32.png") : "";
+    if (mark && iconUrl) {
+      mark.src = iconUrl;
     }
     root.appendChild(wrap);
     (document.body || document.documentElement).appendChild(host);
@@ -232,6 +251,7 @@
       job: q("[data-job]"),
       dot: q("[data-dot]"),
       fill: q("[data-fill]"),
+      stop: q("[data-stop]"),
       fillSection: q("[data-fill-section]"),
       tailor: q("[data-tailor]"),
       gate: q("[data-actions-gate]"),
@@ -329,6 +349,9 @@
       if (wired) return false;
       wired = true;
       el.fill.addEventListener("click", handlers.onFill);
+      if (handlers.onStop) {
+        el.stop.addEventListener("click", handlers.onStop);
+      }
       if (handlers.onFillSection) {
         el.fillSection.addEventListener("click", handlers.onFillSection);
       }
@@ -399,11 +422,25 @@
       clampToViewport();
     },
 
-    setBusy(busy, label) {
+    setBusy(busy, label, canStop) {
       if (!host) return;
       el.fill.disabled = busy;
+      el.fillSection.disabled = busy;
       el.refill.disabled = busy;
       el.fill.textContent = busy ? label || "Filling…" : "Autofill";
+      if (el.stop) {
+        el.stop.hidden = !(busy && canStop !== false);
+        el.stop.disabled = false;
+        el.stop.textContent = "Stop filling";
+      }
+      clampToViewport();
+    },
+
+    setStopping() {
+      if (!host || !el.stop) return;
+      el.stop.disabled = true;
+      el.stop.textContent = "Stopping…";
+      el.fill.textContent = "Stopping…";
     },
 
     showResults({ filled, low, todo }) {

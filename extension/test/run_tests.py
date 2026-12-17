@@ -1532,6 +1532,26 @@ async def run_widget_lifecycle() -> None:
         check("show after close rebuilds", out["reopened"], True)
         check("rebuilt panel is wired once", out["total"], 2)
         check("one panel on the page", out["hosts"], 1)
+
+        # Reloading the extension invalidates chrome.runtime.getURL on open tabs;
+        # mounting the panel must not throw Extension context invalidated.
+        inv = await page.evaluate(
+            """() => {
+                 window.chrome = {
+                   runtime: {
+                     id: 'ext',
+                     getURL() { throw new Error('Extension context invalidated.'); },
+                   },
+                 };
+                 const host = document.getElementById('Quill-widget-host');
+                 if (host) host.shadowRoot.querySelector('[data-close]').click();
+                 const ok = window.__TA.widget.mount({
+                   onFill() {}, onRefill() {}, onApplied() {}, onTodoClick() {},
+                 });
+                 return { ok, mounted: window.__TA.widget.isMounted() };
+               }"""
+        )
+        check("mount survives invalidated chrome.runtime.getURL", inv["ok"] and inv["mounted"], True)
         await browser.close()
 
 
@@ -3536,9 +3556,9 @@ async def run_workday_skills_bugfixes() -> None:
 
     print("\nWorkday skills bugfixes — stale popup, unowned taxonomy, checkboxPanel, input race, cap, false green")
 
-    # Bug 5: skill_list capped at 20 instead of crawling through 60 skills.
-    many = ", ".join(f"Skill{i}" for i in range(1, 46))
-    check("skill_list caps at 20 skills", len(skill_list(ApplicantProfile(skills=many))), 20)
+    # Keep all profile skills (no 20-skill truncation).
+    many = ", ".join(f"Skill{i}" for i in range(1, 36))
+    check("skill_list keeps all 35 profile skills", len(skill_list(ApplicantProfile(skills=many))), 35)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -3636,6 +3656,511 @@ async def run_workday_skills_bugfixes() -> None:
         )
         check("0 new skills added with pre-existing chip is not false green", res3["applied"], 0)
         check("0 new skills added reports failure", res3["failed"], 1)
+
+        # Live Workday DOM regression (observed 2026-12-18):
+        # - multiSelectContainer wraps multiselectInputContainer (must scrape as 1 field)
+        # - selectedItemList has role="listbox" AND child <p data-automation-id="promptOption">
+        #   (must NEVER be mistaken for the search results popup!)
+        # - activeListContainer has assoc=null and ties back via data-uxi-multiselect-id
+        # - Row #1 has aria-selected="true" (keyboard highlight) while unchecked
+        #   (aria-label="Caching not checked", data-automationcheckboxchecked="false",
+        #    input[type="checkbox" aria-checked="false"]) — MUST still be clicked!
+        # - Existing "Structured Query Language (SQL)" chip skips "SQL".
+        page3 = await browser.new_page()
+        page3.on("pageerror", lambda e: errors.append(str(e)))
+        await page3.set_content(
+            """<!doctype html><meta charset="utf-8"><body>
+            <div data-automation-id="formField-skills" data-fkit-id="skills--skills">
+              <label for="skills--skills">Type to Add Skills</label>
+              <div data-automation-id="multiSelectContainer" id="wd-ms-1"
+                   data-uxi-element-id="wd-ms-1" data-uxi-widget-type="multiselect">
+                <div data-automation-id="multiselectInputContainer">
+                  <div data-automation-id="monikerSearchBox">
+                    <input id="skills--skills" data-automation-id="searchBox"
+                           data-uxi-multiselect-id="wd-ms-1" placeholder="Search">
+                  </div>
+                  <ul role="listbox" data-automation-id="selectedItemList"
+                      aria-label="items selected" data-uxi-multiselect-id="wd-ms-1">
+                    <li role="presentation" data-automation-id="menuItem">
+                      <div role="option" data-automation-id="selectedItem">
+                        <div data-automation-id="DELETE_charm"></div>
+                        <p data-automation-id="promptOption" data-automation-label="Structured Query Language (SQL)">Structured Query Language (SQL)</p>
+                      </div>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+            <script>
+              var list = document.querySelector('[data-automation-id="selectedItemList"]');
+              var inp = document.getElementById('skills--skills');
+              var pop = null;
+              var TAX = {
+                caching: ['Caching', 'Web Caching'],
+                docker: ['Docker', 'Docker Compose'],
+              };
+              function addChip(label) {
+                var li = document.createElement('li');
+                li.setAttribute('data-automation-id', 'menuItem');
+                li.innerHTML = '<div role="option" data-automation-id="selectedItem"><p data-automation-id="promptOption" data-automation-label="' + label + '">' + label + '</p></div>';
+                list.appendChild(li);
+              }
+              function openMenu(items) {
+                if (!pop) {
+                  pop = document.createElement('div');
+                  pop.setAttribute('data-automation-id', 'activeListContainer');
+                  pop.setAttribute('role', 'listbox');
+                  document.body.appendChild(pop);
+                }
+                pop.innerHTML = '';
+                items.forEach(function (label, idx) {
+                  var mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-label', label + ' not checked');
+                  // Row #1 is highlighted with aria-selected="true" even when NOT checked!
+                  mi.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+                  mi.setAttribute('data-automation-selected', idx === 0 ? 'true' : 'false');
+                  var leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-automation-checked', 'Not Checked');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-ms-1');
+                  leaf.setAttribute('data-uxi-multiselectlistitem-isselected', 'false');
+                  var cbWrap = document.createElement('div');
+                  cbWrap.setAttribute('data-automation-id', 'checkbox');
+                  cbWrap.setAttribute('data-automationcheckboxchecked', 'false');
+                  var cb = document.createElement('input');
+                  cb.type = 'checkbox';
+                  cb.setAttribute('aria-checked', 'false');
+                  cb.setAttribute('data-automation-id', 'checkboxPanel');
+                  cbWrap.appendChild(cb);
+                  var opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.setAttribute('data-automation-label', label);
+                  opt.textContent = label;
+                  opt.addEventListener('click', function () {
+                    cb.checked = true;
+                    cb.setAttribute('aria-checked', 'true');
+                    cbWrap.setAttribute('data-automationcheckboxchecked', 'true');
+                    leaf.setAttribute('data-automation-checked', 'Checked');
+                    leaf.setAttribute('data-uxi-multiselectlistitem-isselected', 'true');
+                    addChip(label);
+                  });
+                  leaf.append(cbWrap, opt);
+                  mi.appendChild(leaf);
+                  pop.appendChild(mi);
+                });
+              }
+              inp['__reactFiber$Quill'] = { tag: 5 };
+              inp['__reactProps$Quill'] = {
+                onKeyDown: function (e) {
+                  if (!e || e.key !== 'Enter') return;
+                  var q = (inp.value || '').trim().toLowerCase();
+                  setTimeout(function () { openMenu(TAX[q] || []); }, 150);
+                }
+              };
+              document.addEventListener('keydown', function (e) {
+                if (e.target === inp) inp['__reactProps$Quill'].onKeyDown(e);
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page3.add_script_tag(path=str(EXT / "src" / name))
+        live = await page3.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'SQL',
+                      values: ['SQL', 'Caching', 'Docker'], label: 'Type to Add Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   scrapedCount: S.fields.length,
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("live Workday nested multiSelectContainer scrapes as 1 field", live["scrapedCount"], 1)
+        check("live Workday activeListContainer + row#1 aria-selected=true commits Caching & Docker (and keeps SQL)",
+              live["chips"],
+              ["Structured Query Language (SQL)", "Caching", "Docker"])
+        check("live Workday skills applied", live["applied"], 1)
+        check("live Workday skills no failure", live["failed"], 0)
+        long_val = await page3.evaluate(
+            """() => {
+                 const list = document.querySelector('[data-automation-id="selectedItemList"]');
+                 for (let i = 0; i < 12; i += 1) {
+                   const li = document.createElement('li');
+                   li.innerHTML = '<div data-automation-id="selectedItem"><p data-automation-id="promptOption">SkillNumberLongName' + i + '</p></div>';
+                   list.appendChild(li);
+                 }
+                 return window.__TA.scrape().fields[0].value;
+               }"""
+        )
+        check("selectedItemList value is not truncated at 120 chars", "SkillNumberLongName11" in long_val, True)
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+async def run_stop_filling() -> None:
+    """Stop filling button: appears during fill, halts slow multiselect immediately, broadcasts TA_STOP, allows refill."""
+    from playwright.async_api import async_playwright
+
+    print("\nStop filling button — halts mid-fill, broadcasts TA_STOP, cleans up state")
+    shadow = "document.getElementById('Quill-widget-host').shadowRoot"
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(
+            """<!doctype html><meta charset="utf-8"><body>
+            <h2>Job application</h2>
+            <form>
+              <label for="fn">First Name</label><input id="fn" type="text">
+              <div data-automation-id="formField-skills">
+                <label id="sk-l">Skills</label>
+                <div id="sk-w" data-automation-id="multiSelectContainer" role="combobox" aria-labelledby="sk-l">
+                  <ul data-automation-id="selectedItemList"></ul>
+                  <input id="sk-i" data-automation-id="searchBox" placeholder="Search">
+                </div>
+              </div>
+              <label for="ln">Last Name</label><input id="ln" type="text">
+            </form>
+            <script>
+              document.getElementById('sk-i')['__reactProps$Quill'] = { onKeyDown() {} };
+            </script>
+            </body>"""
+        )
+        await page.evaluate(
+            """() => {
+                 window.__sent = [];
+                 window.chrome = {
+                   runtime: {
+                     id: 'test-ext',
+                     sendMessage(msg, cb) {
+                       window.__sent.push(msg);
+                       if (msg.type === 'ping') return cb({ ok: true, data: { name: 'A', ready: true, has_resume: true } });
+                       if (msg.type === 'resolve') {
+                         const fields = msg.payload.fields;
+                         const byId = (id) => fields.find((f) => f.id === id);
+                         const fills = [
+                           { idx: byId('fn').idx, selector: '#fn', label: 'First Name', action: 'text', value: 'Ashutosh', key: 'first_name', confidence: 'high' },
+                           { idx: byId('sk-w').idx, selector: '#sk-w', label: 'Skills', action: 'multiselect', value: 'S1',
+                             values: ['S1','S2','S3','S4','S5','S6','S7','S8','S9','S10'], key: 'skills', confidence: 'low' },
+                           { idx: byId('ln').idx, selector: '#ln', label: 'Last Name', action: 'text', value: 'Jha', key: 'last_name', confidence: 'high' },
+                         ];
+                         return cb({ ok: true, data: { fills, unresolved: [], sections_needed: {}, job_title: '', company: '', ats: 'workday', known_job: false, has_resume: true } });
+                       }
+                       cb({ ok: true });
+                     },
+                     onMessage: { addListener() {} },
+                   },
+                 };
+               }"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        await page.wait_for_selector("#Quill-widget-host", state="attached", timeout=5000)
+        stop_hidden_before = await page.evaluate(f"() => {shadow}.querySelector('[data-stop]').hidden")
+        check("stop button hidden before fill", stop_hidden_before, True)
+
+        # Start filling; it will enter the slow 10-skill multiselect.
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_timeout(350)
+
+        during = await page.evaluate(
+            f"""() => ({{
+                  stopHidden: {shadow}.querySelector('[data-stop]').hidden,
+                  fillDisabled: {shadow}.querySelector('[data-fill]').disabled,
+                }})"""
+        )
+        check("stop button visible during fill", during["stopHidden"], False)
+        check("autofill button disabled during fill", during["fillDisabled"], True)
+
+        # Click Stop filling and measure how quickly the fill settles.
+        t0 = asyncio.get_event_loop().time()
+        await page.evaluate(f"() => {shadow}.querySelector('[data-stop]').click()")
+        await page.wait_for_function(
+            f"() => !{shadow}.querySelector('[data-fill]').disabled",
+            timeout=3000,
+        )
+        elapsed_ms = (asyncio.get_event_loop().time() - t0) * 1000
+
+        after = await page.evaluate(
+            f"""() => ({{
+                  stopHidden: {shadow}.querySelector('[data-stop]').hidden,
+                  msg: {shadow}.querySelector('[data-msg]').textContent,
+                  fn: document.getElementById('fn').value,
+                  ln: document.getElementById('ln').value,
+                  failedMarks: document.querySelectorAll('.ta-mark-fail').length,
+                  broadcastStop: window.__sent.some(m => m.type === 'broadcast' && m.message && m.message.type === 'TA_STOP'),
+                }})"""
+        )
+        check("stopped quickly (< 1.5s)", elapsed_ms < 1500, True)
+        check("stop button hidden again after stop", after["stopHidden"], True)
+        check("message says Stopped filling", "Stopped filling" in after["msg"], True)
+        check("TA_STOP broadcast to child frames", after["broadcastStop"], True)
+        check("field before stop was filled", after["fn"], "Ashutosh")
+        check("field after stop was not touched", after["ln"], "")
+        check("interrupted field not marked red fail", after["failedMarks"], 0)
+
+        # A subsequent run after stopping resets cancellation and fills normally.
+        await page.evaluate(
+            """() => {
+                 const prev = window.chrome.runtime.sendMessage;
+                 window.chrome.runtime.sendMessage = (msg, cb) => {
+                   if (msg.type === 'resolve') {
+                     const ln = msg.payload.fields.find((f) => f.id === 'ln');
+                     return cb({ ok: true, data: {
+                       fills: [{ idx: ln.idx, selector: '#ln', label: 'Last Name', action: 'text', value: 'Jha', key: 'last_name', confidence: 'high' }],
+                       unresolved: [], sections_needed: {}, job_title: '', company: '', ats: 'workday', known_job: false, has_resume: true,
+                     } });
+                   }
+                   return prev(msg, cb);
+                 };
+               }"""
+        )
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_function(
+            f"() => document.getElementById('ln').value === 'Jha' && !{shadow}.querySelector('[data-fill]').disabled",
+            timeout=3000,
+        )
+        ln_after_retry = await page.evaluate("() => document.getElementById('ln').value")
+        check("subsequent fill works after stopping", ln_after_retry, "Jha")
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+async def run_replace_resume_and_texts() -> None:
+    """Replace pre-filled text fields and delete+reupload an existing resume without touching cover letters or section delete buttons."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+    from backend.api.main import app
+
+    print("\nReplace pre-filled texts and replace already-uploaded resume")
+    shadow = "document.getElementById('Quill-widget-host').shadowRoot"
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        # Scenario A: file input present alongside uploaded resume (remounts on delete),
+        # plus pre-filled texts, cover letter item (must NOT delete), and workExperience delete button (must NOT click).
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(
+            """<!doctype html><body>
+            <form>
+              <div data-automation-id="workExperience-1">
+                <button type="button" data-automation-id="panel-set-delete-button" id="exp-del">Delete</button>
+                <div data-automation-id="formField-jobTitle">
+                  <label for="jt">Job Title</label>
+                  <input id="jt" type="text" value="Old Outdated Title" />
+                </div>
+                <div data-automation-id="formField-roleDescription">
+                  <label for="rd">Role Description</label>
+                  <textarea id="rd">Stale bullets from last year</textarea>
+                </div>
+              </div>
+              <div data-automation-id="formField-custom">
+                <label for="why">Why do you want to join Acme?</label>
+                <textarea id="why">Keep my hand-written answer</textarea>
+              </div>
+              <div data-automation-id="resumeSection">
+                <h3>Resume</h3>
+                <div data-automation-id="file-upload-item" id="old-resume-item">
+                  <div data-automation-id="file-upload-item-name">Old_Resume.pdf</div>
+                  <button type="button" data-automation-id="delete-file" id="del-resume" aria-label="Delete">Delete</button>
+                </div>
+                <div id="resume-drop" data-automation-id="file-upload-drop-zone">
+                  <input id="resume-input" type="file" data-automation-id="file-upload-input-ref" />
+                </div>
+              </div>
+              <div data-automation-id="formField-coverLetter">
+                <label>Cover Letter</label>
+                <div data-automation-id="file-upload-item" id="old-cover-item">
+                  <div data-automation-id="file-upload-item-name">Old_Cover.pdf</div>
+                  <button type="button" data-automation-id="delete-file" id="del-cover" aria-label="Delete">Delete</button>
+                </div>
+              </div>
+            </form>
+            <script>
+              window.__log = { expDel: 0, coverDel: 0, resumeDel: 0, uploadedName: '' };
+              document.getElementById('exp-del').addEventListener('click', () => { window.__log.expDel += 1; });
+              document.getElementById('del-cover').addEventListener('click', () => {
+                window.__log.coverDel += 1;
+                document.getElementById('old-cover-item').remove();
+              });
+              function wireInput(inp) {
+                inp.addEventListener('change', () => {
+                  window.__log.uploadedName = inp.files && inp.files[0] ? inp.files[0].name : '';
+                });
+              }
+              wireInput(document.getElementById('resume-input'));
+              document.getElementById('del-resume').addEventListener('click', () => {
+                window.__log.resumeDel += 1;
+                setTimeout(() => {
+                  const item = document.getElementById('old-resume-item');
+                  if (item) item.remove();
+                  // Simulate React remounting a fresh file input after deletion
+                  const drop = document.getElementById('resume-drop');
+                  drop.innerHTML = '<input id="resume-input-fresh" type="file" data-automation-id="file-upload-input-ref" />';
+                  wireInput(document.getElementById('resume-input-fresh'));
+                }, 120);
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+        scraped = await page.evaluate("() => window.__TA.scrape().fields")
+        client = TestClient(app, base_url=LOCAL_API)
+        resolved = client.post(
+            "/api/autofill/resolve",
+            json={"url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/SWE/apply", "fields": scraped},
+        ).json()
+        b64 = "JVBERi0xLjQK"  # "%PDF-1.4\n"
+        out = await page.evaluate(
+            """async ({ fills, b64 }) => {
+                 const S = window.__TA.scrape();
+                 const file = window.__TA.base64ToFile(b64, 'Ashutosh_Tailored.pdf', 'application/pdf');
+                 const res = await window.__TA.applyFills(fills, S.elements, file);
+                 return {
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                   jt: document.getElementById('jt').value,
+                   rd: document.getElementById('rd').value,
+                   why: document.getElementById('why').value,
+                   oldResumeGone: !document.getElementById('old-resume-item'),
+                   coverStillThere: !!document.getElementById('old-cover-item'),
+                   log: window.__log,
+                 };
+               }""",
+            {"fills": resolved["fills"], "b64": b64},
+        )
+        check("pre-filled Job Title replaced on normal Autofill", out["jt"], "Software Engineer")
+        check("pre-filled Role Description replaced on normal Autofill",
+              "Migrated 5M deployed devices" in out["rd"], True)
+        check("unknown custom answer preserved", out["why"], "Keep my hand-written answer")
+        check("old uploaded resume was deleted", out["oldResumeGone"], True)
+        check("delete-file clicked once for resume", out["log"]["resumeDel"], 1)
+        check("new resume uploaded to remounted file input", out["log"]["uploadedName"], "Ashutosh_Tailored.pdf")
+        check("Work Experience delete button NOT clicked", out["log"]["expDel"], 0)
+        check("Cover Letter delete button NOT clicked", out["log"]["coverDel"], 0)
+        check("Cover Letter still present", out["coverStillThere"], True)
+        check("no failures in Scenario A", out["failed"], 0)
+
+        # Scenario C: null resumeFile must NEVER delete an existing uploaded resume.
+        page_null = await browser.new_page()
+        page_null.on("pageerror", lambda e: errors.append(str(e)))
+        await page_null.set_content(
+            """<!doctype html><body>
+            <div data-automation-id="resumeSection">
+              <div data-automation-id="file-upload-item" id="keep-item">
+                <button type="button" data-automation-id="delete-file" id="del-keep">Delete</button>
+              </div>
+              <input id="f" type="file" />
+            </div>
+            <script>
+              window.__deleted = false;
+              document.getElementById('del-keep').addEventListener('click', () => { window.__deleted = true; });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page_null.add_script_tag(path=str(EXT / "src" / name))
+        null_res = await page_null.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'file', key: 'resume', label: 'Resume' }],
+                   S.elements, null
+                 );
+                 return { deleted: window.__deleted, failed: res.failed.length };
+               }"""
+        )
+        check("missing replacement resume never deletes existing upload", null_res["deleted"], False)
+        check("missing replacement resume reports failure", null_res["failed"], 1)
+
+        # Scenario B: portal hides <input type="file"> until old resume is deleted; content.js handles it end-to-end.
+        page_hidden = await browser.new_page()
+        page_hidden.on("pageerror", lambda e: errors.append(str(e)))
+        await page_hidden.set_content(
+            """<!doctype html><body>
+            <form>
+              <div data-automation-id="resumeSection">
+                <h3>Resume</h3>
+                <div data-automation-id="file-upload-item" id="hidden-old-item">
+                  <div data-automation-id="file-upload-item-name">Legacy_Resume.pdf</div>
+                  <button type="button" data-automation-id="delete-file" id="hidden-del" aria-label="Delete">Delete</button>
+                </div>
+                <div id="mount-point"></div>
+              </div>
+            </form>
+            <script>
+              window.__hiddenUploaded = '';
+              document.getElementById('hidden-del').addEventListener('click', () => {
+                setTimeout(() => {
+                  const it = document.getElementById('hidden-old-item');
+                  if (it) it.remove();
+                  document.getElementById('mount-point').innerHTML =
+                    '<input id="late-file" type="file" data-automation-id="file-upload-input-ref" />';
+                  const inp = document.getElementById('late-file');
+                  inp.addEventListener('change', () => {
+                    window.__hiddenUploaded = inp.files && inp.files[0] ? inp.files[0].name : '';
+                  });
+                }, 120);
+              });
+            </script>
+            </body>"""
+        )
+        await page_hidden.evaluate(
+            """(b64) => {
+                 window.__onMessage = null;
+                 window.chrome = {
+                   runtime: {
+                     id: 'test-ext',
+                     getURL: (p) => '',
+                     onMessage: { addListener: (fn) => { window.__onMessage = fn; } },
+                     sendMessage: (msg, cb) => {
+                       if (msg.type === 'ping') return cb({ ok: true, data: { name: 'Ashutosh', ready: true, has_resume: true } });
+                       if (msg.type === 'resolve') {
+                         return cb({ ok: true, data: {
+                           fills: [], unresolved: [], sections_needed: {},
+                           job_title: 'SWE', company: 'Acme', ats: 'workday', known_job: true, has_resume: true,
+                         } });
+                       }
+                       if (msg.type === 'resume') {
+                         return cb({ ok: true, data: {
+                           filename: 'Ashutosh_New.pdf', mime: 'application/pdf', b64, tailored: true, job_id: 'j1',
+                         } });
+                       }
+                       cb({ ok: true, data: {} });
+                     },
+                   },
+                 };
+               }""",
+            b64,
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await page_hidden.add_script_tag(path=str(EXT / "src" / name))
+        await page_hidden.evaluate("() => window.__onMessage({ type: 'TA_SHOW' }, {}, () => {})")
+        await page_hidden.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        await page_hidden.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page_hidden.wait_for_function(
+            "() => window.__hiddenUploaded === 'Ashutosh_New.pdf'", timeout=5000
+        )
+        hidden_out = await page_hidden.evaluate(
+            "() => ({ uploaded: window.__hiddenUploaded, oldGone: !document.getElementById('hidden-old-item') })"
+        )
+        check("hidden file input: old resume deleted", hidden_out["oldGone"], True)
+        check("hidden file input: new resume uploaded after mount", hidden_out["uploaded"], "Ashutosh_New.pdf")
         check("no page errors", errors, [])
         await browser.close()
 
@@ -3666,6 +4191,8 @@ async def main() -> None:
     await run_workday_my_experience_sections()
     await run_workday_my_info_and_current_work()
     await run_workday_skills_bugfixes()
+    await run_stop_filling()
+    await run_replace_resume_and_texts()
     if "--integration" in sys.argv:
         await run_real_extension_worlds()
         await run_integration()
