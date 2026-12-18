@@ -350,7 +350,7 @@
       } catch (e) {
         /* keep waiting */
       }
-      await sleep(80);
+      await sleep(25);
     }
     return false;
   }
@@ -544,16 +544,19 @@
    *      arrives. Never adopt a pre-existing unowned popup whose rows never
    *      changed, and wait out a grace window for an owned popup.
    */
-  async function workdayRows(container, want, staleKey, existingPopups, timeoutMs) {
+  async function workdayRows(container, want, staleKey, existingPopups, timeoutMs, checkLanded) {
     const started = Date.now();
-    const deadline = started + (timeoutMs || 3000);
-    const unownedGrace = Math.min(timeoutMs || 3000, 1200);
+    const deadline = started + (timeoutMs || 2500);
+    const unownedGrace = Math.min(timeoutMs || 2500, 450);
     const scope = workdayScope(container);
-    let last = { rows: [], owned: false, fresh: false };
+    let last = { rows: [], owned: false, fresh: false, landed: false };
     let previous = null;
     let emptySteady = 0;
 
     while (Date.now() < deadline && !cancelRequested) {
+      if (checkLanded && checkLanded()) {
+        return { rows: [], owned: true, fresh: true, landed: true };
+      }
       const { popup, owned } = workdayPopup(container);
       const rows = popup ? workdayOptionNodes(popup) : [];
       const texts = rows.map((r) => norm(optionText(r)));
@@ -562,11 +565,11 @@
 
       // Fast exit when an owned popup explicitly transitioned to "No Items",
       // or stayed on "No Items" past a short server round-trip window so
-      // consecutive missing skills do not burn the full 3s deadline each.
+      // consecutive missing skills do not burn the full deadline each.
       if (owned && rows.length && !hasReal && texts.every((t) => NO_RESULTS_OPTION.test(t))) {
-        if (!staleKey || key !== staleKey || Date.now() - started >= 1000) {
+        if (!staleKey || key !== staleKey || Date.now() - started >= 400) {
           emptySteady += 1;
-          if (emptySteady >= 2) return { rows: [], owned: true, fresh: true };
+          if (emptySteady >= 2) return { rows: [], owned: true, fresh: true, landed: false };
         }
       } else {
         emptySteady = 0;
@@ -579,11 +582,11 @@
           // a fresh answer — doing so would trick the caller into thinking Tab
           // handled the search and suppress the Enter fallback.
           if (bestOptionIndex(texts, want, false) >= 0) {
-            return { rows, owned: true, fresh: true };
+            return { rows, owned: true, fresh: true, landed: false };
           }
           const changed = !staleKey || key !== staleKey;
-          if (changed && key === previous) return { rows, owned: true, fresh: true };
-          if (changed) last = { rows, owned: true, fresh: true };
+          if (changed && key === previous) return { rows, owned: true, fresh: true, landed: false };
+          if (changed) last = { rows, owned: true, fresh: true, landed: false };
         } else {
           // An unowned popup that already existed untouched before this query,
           // or whose data-associated-widget points to another element in the
@@ -596,14 +599,14 @@
           if (!isUntouchedDecoy && !pointsElsewhere) {
             const changed = !staleKey || key !== staleKey;
             if (Date.now() - started >= unownedGrace) {
-              return { rows, owned: false, fresh: changed };
+              return { rows, owned: false, fresh: changed, landed: false };
             }
-            last = { rows, owned: false, fresh: changed };
+            last = { rows, owned: false, fresh: changed, landed: false };
           }
         }
       }
       previous = key;
-      await sleep(120);
+      await sleep(40);
     }
     return last;
   }
@@ -827,14 +830,15 @@
         const staleKey = popupSignature(container);
         step.tab = viaBridge(input, { op: "keydown", key: "Tab", value });
         if (step.tab === "ok") {
-          ok = await waitFor(() => landed(value), 700);
-          step.committedByTab = ok;
-
-          if (!ok) {
-            const tabWait = mode === "tab" ? 3000 : 1400;
-            const { rows, owned, fresh } = await workdayRows(
-              container, value, staleKey, existingPopups, tabWait
-            );
+          const tabWait = mode === "tab" ? 2500 : 900;
+          const res = await workdayRows(
+            container, value, staleKey, existingPopups, tabWait, () => landed(value)
+          );
+          if (res.landed) {
+            ok = true;
+            step.committedByTab = true;
+          } else {
+            const { rows, owned, fresh } = res;
             if (owned && fresh && rows.length) sawOwnedPopup = true;
             const texts = rows.map((r) => optionText(r));
             step.popup = rows.length ? (owned ? "owned" : "unowned") : "none";
@@ -872,7 +876,7 @@
         // searchBox listeners; only clear first if the box already holds value.
         if (input.value === value) setNativeValue(input, "");
         setNativeValue(input, value);
-        await sleep(180);
+        await sleep(25);
         if (probe.hasFiber && input.value === value) {
           pressEnter(input);
         } else {
@@ -880,11 +884,13 @@
           if (enterRes !== "ok") pressEnter(input);
         }
 
-        ok = await waitFor(() => landed(value), 450);
-        if (!ok) {
-          const { rows, owned, fresh } = await workdayRows(
-            container, value, enterStaleKey, enterExisting, 3000
-          );
+        const res = await workdayRows(
+          container, value, enterStaleKey, enterExisting, 2500, () => landed(value)
+        );
+        if (res.landed) {
+          ok = true;
+        } else {
+          const { rows, owned, fresh } = res;
           const texts = rows.map((r) => optionText(r));
           step.popup = rows.length ? (owned ? "owned" : "unowned") : "none";
           step.rows = texts.slice(0, 8).map((t) => norm(t).slice(0, 60));
@@ -903,7 +909,7 @@
       step.landed = ok;
       step.chipsAfter = workdayChips(container);
       if (ok) added += 1;
-      await sleep(150);
+      await sleep(30);
     }
 
     // Clear the search input once after the loop and dismiss the popup.
@@ -1276,7 +1282,7 @@
         if (answered && key === previous) break;
       }
       previous = key;
-      await sleep(120);
+      await sleep(40);
     }
 
     // A settled list without a matching row is a miss. The lone row it shows
@@ -1336,7 +1342,7 @@
     } catch (e) {
       return false;
     }
-    await sleep(350);
+    await waitFor(() => anyOptionsVisible() || !!searchBoxFor(el), 220);
     return true;
   }
 
@@ -1453,13 +1459,13 @@
       const search = searchBoxFor(el);
       if (search) {
         fillText(search, candidate, true);
-        await sleep(450);
+        await sleep(60);
       } else if (el.tagName === "INPUT") {
         fillText(el, candidate, true);
-        await sleep(450);
+        await sleep(60);
       }
-      if (await pickOpenOption(candidate, 2500)) {
-        await sleep(150);
+      if (await pickOpenOption(candidate, 2000)) {
+        await sleep(30);
         return true;
       }
       // Re-open if rejecting the last attempt collapsed the listbox.
@@ -1469,7 +1475,7 @@
     const leftoverSearch = searchBoxFor(el);
     if (leftoverSearch && leftoverSearch.value) fillText(leftoverSearch, "", true);
     closeListbox();
-    await sleep(150);
+    await sleep(30);
     return false;
   }
 
@@ -1510,7 +1516,7 @@
 
       const before = chipCount(el);
       fillText(box, value, true);          // never blur: that closes the menu
-      await sleep(450);
+      await sleep(60);
 
       // Prefer the portal's own taxonomy entry when it offers one...
       let ok = false;
@@ -1518,7 +1524,7 @@
         // A generous deadline costs nothing now: a miss is settled by the menu
         // going quiet, not by running the clock out. What the deadline buys is
         // room for a slow taxonomy search on the far side of a server.
-        ok = await pickOpenOption(value, 2500);
+        ok = await pickOpenOption(value, 2200);
         if (!ok && !anyOptionsVisible()) hasListbox = false;
       }
 
@@ -1530,11 +1536,12 @@
       // screen Enter commits whichever row is highlighted ("Other").
       if (!ok && !anyOptionsVisible()) {
         pressEnter(box);
-        await sleep(400);
-        ok = chipCount(el) > before;
-        if (!ok && (await waitFor(() => anyOptionsVisible(), 1200))) {
+        ok = await waitFor(() => chipCount(el) > before || anyOptionsVisible(), 600);
+        if (chipCount(el) > before) {
+          ok = true;
+        } else if (ok || (await waitFor(() => anyOptionsVisible(), 800))) {
           hasListbox = true;
-          ok = await pickOpenOption(value, 2500);
+          ok = await pickOpenOption(value, 2200);
         }
       }
 
@@ -1544,7 +1551,7 @@
         // Leave nothing half-typed — a stray value commits itself on blur.
         fillText(box, "", true);
       }
-      await sleep(200);
+      await sleep(35);
     }
 
     const box = searchBoxFor(el);
@@ -1703,7 +1710,7 @@
         () => !btn.isConnected || !isVisible(btn) || (item && (!item.isConnected || !isVisible(item))),
         2000
       );
-      await sleep(200);
+      await sleep(80);
     }
     return deleted;
   }
@@ -1895,7 +1902,7 @@
       }
       if (onProgress) onProgress(applied.length, failed.length);
       if (cancelRequested) break;
-      await sleep(fill.action === "combobox" || fill.action === "select" || fill.action === "multiselect" ? 60 : 25);
+      if (fill.action === "combobox" || fill.action === "multiselect") await sleep(20);
     }
 
     return { applied, failed, stopped: cancelRequested };
@@ -2080,7 +2087,7 @@
         have = now;
       }
     }
-    if (added) await sleep(400);
+    if (added) await sleep(100);
     return added;
   };
 

@@ -383,7 +383,7 @@
       clearTimeout(pending.timer);
       if (pending.ownDone && pending.reported >= pending.expected) {
         // Brief grace in case a slower frame is still acking.
-        pending.timer = setTimeout(done, 500);
+        pending.timer = setTimeout(done, 150);
       }
     };
     pending.noteStarting = () => {
@@ -516,7 +516,7 @@
     pending.maybeDone = () => {
       clearTimeout(pending.timer);
       if (pending.reported >= pending.expected && pending.expected > 0) {
-        pending.timer = setTimeout(done, 300);
+        pending.timer = setTimeout(done, 100);
       }
     };
     pending.noteStarting = () => {
