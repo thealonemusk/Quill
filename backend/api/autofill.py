@@ -420,7 +420,13 @@ def _resolve_one(
         return Fill(**base, action="select", value=choice, options=field.options,
                     key=key, confidence="high")
 
-    if field.role == "combobox" or field.tag not in {"input", "textarea"}:
+    is_search_prompt = (
+        field.role == "combobox"
+        or field.tag not in {"input", "textarea"}
+        or (field.automation or "").lower() in {"searchbox", "sourceprompt"}
+        or (key == "how_heard" and "search" in (field.placeholder or "").lower())
+    )
+    if is_search_prompt:
         return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
                     values=_option_candidates(key, desired), pick_first=(key == "how_heard"))
 

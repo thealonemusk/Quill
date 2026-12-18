@@ -685,24 +685,27 @@
     const leaf =
       row.closest('[data-automation-id="promptLeafNode"]') ||
       (menuItem && menuItem.querySelector('[data-automation-id="promptLeafNode"]'));
-    // Query input[type="checkbox"] separately from checkboxPanel: in Workday's
-    // DOM checkboxPanel can either wrap the <input> or be the <input> itself.
+    // Query input[type="checkbox"]/input[type="radio"] separately from wrapper
+    // nodes: in Workday's DOM checkboxPanel / radioBtn can either wrap the
+    // <input> or be the <input> itself.
     const inputBox =
-      (menuItem && menuItem.querySelector('input[type="checkbox"]')) ||
-      row.querySelector('input[type="checkbox"]');
+      (menuItem && menuItem.querySelector('input[type="checkbox"], input[type="radio"]')) ||
+      row.querySelector('input[type="checkbox"], input[type="radio"]');
     const checkboxWrap =
-      (menuItem && menuItem.querySelector('[data-automation-id="checkbox"]')) ||
-      row.querySelector('[data-automation-id="checkbox"]');
+      (menuItem &&
+        menuItem.querySelector('[data-automation-id="checkbox"], [data-automation-id="radioBtn"]')) ||
+      row.querySelector('[data-automation-id="checkbox"], [data-automation-id="radioBtn"]');
     const panelBox =
       (menuItem && menuItem.querySelector('[data-automation-id="checkboxPanel"]')) ||
       row.querySelector('[data-automation-id="checkboxPanel"]');
-    const box = inputBox || panelBox;
+    const box = inputBox || panelBox || checkboxWrap;
     const isCheckedValue = (v) => /^(true|checked)$/i.test((v || "").trim());
-    // Live Workday multiselect rows set aria-selected="true" on the FIRST
-    // (keyboard-highlighted) option even while its checkbox is unchecked
-    // (aria-label="Caching not checked", data-automationcheckboxchecked="false",
-    // data-uxi-multiselectlistitem-isselected="false"). When any checkbox or
-    // explicit checked-state attribute exists, trust ONLY that — never
+    // Live Workday multiselect & single-select prompt rows set
+    // aria-selected="true" on the FIRST (keyboard-highlighted) option even
+    // while its checkbox/radio is unchecked (aria-label="... not checked",
+    // data-automationcheckboxchecked="false",
+    // data-uxi-multiselectlistitem-isselected="false"). When any checkbox/radio
+    // or explicit checked-state attribute exists, trust ONLY that — never
     // menuItem[aria-selected="true"], or row #1 is skipped without clicking.
     const hasCheckboxMeta = !!(
       inputBox ||
@@ -718,7 +721,9 @@
           (inputBox &&
             (inputBox.checked || inputBox.getAttribute("aria-checked") === "true")) ||
           (checkboxWrap &&
-            isCheckedValue(checkboxWrap.getAttribute("data-automationcheckboxchecked"))) ||
+            (isCheckedValue(checkboxWrap.getAttribute("data-automationcheckboxchecked")) ||
+              isCheckedValue(checkboxWrap.getAttribute("data-automationradiochecked")) ||
+              checkboxWrap.getAttribute("aria-checked") === "true")) ||
           (leaf &&
             (leaf.getAttribute("data-uxi-multiselectlistitem-isselected") === "true" ||
               isCheckedValue(leaf.getAttribute("data-automation-checked")))) ||
@@ -729,7 +734,7 @@
         );
       }
       const ariaLabel = (menuItem && menuItem.getAttribute("aria-label")) || "";
-      if (/\bnot checked\b/i.test(ariaLabel)) return false;
+      if (/\bnot (checked|selected)\b/i.test(ariaLabel)) return false;
       return !!(
         (menuItem && menuItem.getAttribute("aria-selected") === "true") ||
         row.getAttribute("aria-selected") === "true"
@@ -1349,81 +1354,196 @@
   /**
    * Pick the first real option from a dropdown/prompt (used explicitly for
    * "How Did You Hear About Us?", where employer taxonomies vary wildly and
-   * Workday often nests a category folder above a sub-list of choices).
+   * Workday often nests a category folder above an async sub-list of choices,
+   * or requires typing into a searchBox before showing results).
    */
-  async function fillComboboxFirst(el) {
+  async function fillComboboxFirst(el, candidates) {
     if (!isVisible(el)) return false;
     const container = workdayContainer(el);
     const chipsBefore = container ? workdayChips(container) : 0;
     const shownBefore = container ? shownIn(container) : norm(el.innerText || el.value || "");
     const existingPopups = snapshotPopups();
+    const isPlaceholderLabel = (t) =>
+      !t ||
+      TRANSIENT_OPTION.test(t) ||
+      /^select( one| an option|\.\.\.)?$|^please select$|^-$|^--$|^search$|^back$/i.test(t);
 
-    const trigger =
-      (container &&
-        (container.querySelector('[data-automation-id="promptIcon"], button, input') ||
-          container)) ||
-      el;
-    if (!(await openWidget(trigger))) return false;
-    if (container && trigger !== container && !workdayPopup(container).popup) {
-      container.click();
-      await sleep(300);
-    }
+    const isBackOrHeader = (r) => {
+      if (!r || !r.getAttribute) return false;
+      const auto = (r.getAttribute("data-automation-id") || "").toLowerCase();
+      if (auto === "backbutton" || auto === "prompttitle") return true;
+      if (r.closest('[data-automation-id="backButton"], [data-automation-id="promptTitle"]')) return true;
+      return false;
+    };
 
     const realOptions = () => {
       if (container) {
         const { popup, owned } = workdayPopup(container);
         if (popup) {
-          const rows = workdayOptionNodes(popup).filter((r) => {
-            const t = norm(optionText(r));
-            return t && !TRANSIENT_OPTION.test(t) && !/^select( one| an option|\.\.\.)?$|^please select$|^-$|^--$/.test(t);
-          });
+          const rows = workdayOptionNodes(popup).filter(
+            (r) => !isBackOrHeader(r) && !isPlaceholderLabel(norm(optionText(r)))
+          );
           const key = rows.map((r) => norm(optionText(r))).join("|");
           const untouchedDecoy =
             !owned && existingPopups.has(popup) && existingPopups.get(popup) === key;
           if (!untouchedDecoy && rows.length) return rows;
         }
       }
-      return visibleOptions().filter((o) => {
-        const t = norm(optionText(o));
-        return t && !TRANSIENT_OPTION.test(t) && !/^select( one| an option|\.\.\.)?$|^please select$|^-$|^--$/.test(t);
-      });
+      return visibleOptions().filter(
+        (o) => !isBackOrHeader(o) && !isPlaceholderLabel(norm(optionText(o)))
+      );
     };
 
+    const hasChipContainer = Boolean(
+      container && container.querySelector('[data-automation-id="selectedItemList"], input')
+    );
     const committed = () => {
       if (container) {
-        return workdayChips(container) > chipsBefore || shownIn(container) !== shownBefore;
+        if (workdayChips(container) > chipsBefore) return true;
+        if (hasChipContainer) return false;
+        const now = shownIn(container);
+        return !!now && !isPlaceholderLabel(now) && now !== shownBefore;
       }
       const now = norm(el.innerText || el.value || "");
-      return !!now && now !== shownBefore;
+      return !!now && !isPlaceholderLabel(now) && now !== shownBefore;
     };
 
-    // Up to 2 levels: handles Workday's cascading "How Did You Hear About Us?"
-    // where clicking category #1 (e.g. "Job Board") opens a sub-list.
-    for (let depth = 0; depth < 2 && !cancelRequested; depth += 1) {
-      if (!(await waitFor(() => realOptions().length > 0, 2200))) break;
-      const rows = realOptions();
-      const first = rows[0];
-      const sigBefore = rows.map((r) => norm(optionText(r))).join("|");
-      first.scrollIntoView({ block: "nearest" });
-      first.click();
-      await sleep(350);
-      if (committed()) {
-        await sleep(150);
-        return true;
-      }
-      // If a sub-list replaced the rows, loop once more to click its first option.
-      const nextSig = realOptions().map((r) => norm(optionText(r))).join("|");
-      if (!nextSig || nextSig === sigBefore) {
-        if (container && first.isConnected && (await clickWorkdayRow(first, committed))) {
-          await sleep(150);
-          return true;
+    const sigOf = (rows) => rows.map((r) => norm(optionText(r))).join("|");
+
+    // Step 1: Open the browse list (prefer promptIcon, then button/input/container).
+    // Wait for async XHR rows before trying a second click so we never toggle-close
+    // a slow popup that was already opening.
+    const promptIcon = container && container.querySelector('[data-automation-id="promptIcon"]');
+    const trigger =
+      promptIcon ||
+      (container && (container.querySelector("button, input") || container)) ||
+      el;
+    if (!(await openWidget(trigger))) return false;
+    let opened = await waitFor(() => realOptions().length > 0, 1200);
+    if (!opened && container && trigger !== container && !cancelRequested) {
+      container.click();
+      opened = await waitFor(() => realOptions().length > 0, 900);
+    }
+    const input = (container && container.querySelector("input")) || (el.tagName === "INPUT" ? el : null);
+    if (!opened && input && !cancelRequested) {
+      input.focus({ preventScroll: true });
+      pressEnter(input);
+      opened = await waitFor(() => realOptions().length > 0, 1000);
+    }
+
+    // Step 2: Drill through up to 4 levels (e.g. Category -> Subcategory -> Leaf).
+    // On each click, wait for EITHER commit OR an async sub-list with new rows —
+    // never abort early while Workday shows "Loading...".
+    const drillAndSelect = async () => {
+      let prevSig = "";
+      for (let depth = 0; depth < 4 && !cancelRequested; depth += 1) {
+        const ready = await waitFor(() => {
+          if (committed()) return true;
+          const cur = realOptions();
+          if (!cur.length) return false;
+          return depth === 0 || sigOf(cur) !== prevSig;
+        }, 2200);
+        if (committed()) return true;
+        if (!ready) break;
+
+        const rows = realOptions();
+        if (!rows.length) break;
+        const first = rows[0];
+        const sigBefore = sigOf(rows);
+        const advanced = () => {
+          if (committed()) return true;
+          const cur = realOptions();
+          return cur.length > 0 && sigOf(cur) !== sigBefore;
+        };
+
+        first.scrollIntoView({ block: "nearest" });
+        first.click();
+        // Wait briefly for commit or sub-list replacement; if the row itself is
+        // still on screen unchanged, fall back to clickWorkdayRow (radio/checkbox/menuItem).
+        const moved = await waitFor(advanced, 600);
+        if (committed()) return true;
+        if (!moved) {
+          if (first.isConnected) {
+            await clickWorkdayRow(first, advanced);
+            if (committed()) return true;
+          }
+          // Still wait up to 1.6s more in case Workday is fetching an async sub-list
+          // (popup temporarily shows Loading... with 0 realOptions).
+          const asyncMoved = await waitFor(advanced, 1600);
+          if (committed()) return true;
+          if (!asyncMoved) break;
         }
-        break;
+        prevSig = sigBefore;
       }
+      return committed();
+    };
+
+    if (opened && (await drillAndSelect())) {
+      await sleep(50);
+      return true;
+    }
+
+    // Step 3: Search-only prompt fallback — some Workday tenants do not render
+    // options on bare click and require a search query + Enter/Tab.
+    if (input && !cancelRequested) {
+      const terms = [];
+      const seenTerms = new Set();
+      for (const t of [
+        ...(Array.isArray(candidates) ? candidates : candidates ? [candidates] : []),
+        "LinkedIn",
+        "Website",
+        "Job Board",
+        "Internet",
+        "Career",
+      ]) {
+        const k = norm(t);
+        if (k && !seenTerms.has(k)) {
+          seenTerms.add(k);
+          terms.push(String(t));
+        }
+      }
+      const probe = viaBridgeMeta(input, { op: "probe" });
+      for (const term of terms) {
+        if (cancelRequested || committed()) break;
+        const staleKey = container ? popupSignature(container) : "";
+        const snap = snapshotPopups();
+        try {
+          input.focus({ preventScroll: true });
+        } catch (e) { /* ignore */ }
+        if (input.value === term) setNativeValue(input, "");
+        setNativeValue(input, term);
+        await sleep(30);
+        if (probe.result === "ok" && !probe.hasFiber) {
+          const er = viaBridge(input, { op: "keydown", key: "Enter", value: term });
+          if (er !== "ok") pressEnter(input);
+        } else {
+          pressEnter(input);
+        }
+        let rows = [];
+        if (container) {
+          const res = await workdayRows(container, term, staleKey, snap, 1800, committed);
+          if (res.landed || committed()) {
+            if (input.value) setNativeValue(input, "");
+            return true;
+          }
+          rows = res.rows.filter((r) => !isBackOrHeader(r) && !isPlaceholderLabel(norm(optionText(r))));
+        } else {
+          await waitFor(() => realOptions().length > 0, 1400);
+          rows = realOptions();
+        }
+        if (rows.length) {
+          if (await drillAndSelect()) {
+            if (input.value) setNativeValue(input, "");
+            await sleep(50);
+            return true;
+          }
+        }
+      }
+      if (input.value) setNativeValue(input, "");
     }
 
     closeListbox();
-    await sleep(150);
+    await sleep(40);
     return committed();
   }
 
@@ -1438,8 +1558,8 @@
    */
   async function fillCombobox(el, value, pickFirst) {
     if (!isVisible(el)) return false;
-    if (pickFirst) return fillComboboxFirst(el);
     const candidates = (Array.isArray(value) ? value : [value]).filter(Boolean);
+    if (pickFirst) return fillComboboxFirst(el, candidates);
     if (!candidates.length) return false;
 
     // A single-value Workday prompt — Degree, Field of Study, Source, phone

@@ -3434,6 +3434,222 @@ async def run_workday_my_info_and_current_work() -> None:
         check("How Did You Hear <select> -> first non-placeholder (fair)", dom["srcSelect"], "fair")
         check("Paytm 'I currently work here' checked inside <fieldset>", dom["cb1"], True)
         check("Denr 'I currently work here' stays unchecked", dom["cb2"], False)
+
+        # Case 1: Live Workday How Did You Hear About Us?* — slow async XHR category
+        # open (350ms), async Loading... sub-list (550ms), activeListContainer linked
+        # via data-uxi-multiselect-id, and Row #1 radio leaf with aria-selected="true"
+        # while unchecked (aria-checked="false").
+        p_async = await browser.new_page()
+        await p_async.set_content(
+            """<!doctype html><body>
+            <div data-automation-id="formField-source">
+              <label for="src-live-in">How Did You Hear About Us?*</label>
+              <div id="wd-src-1" data-automation-id="multiSelectContainer">
+                <ul role="listbox" data-automation-id="selectedItemList" id="src-live-chips"></ul>
+                <div data-automation-id="multiselectInputContainer">
+                  <input id="src-live-in" data-automation-id="searchBox" placeholder="Search" />
+                </div>
+                <span data-automation-id="promptIcon" id="src-live-icon">▼</span>
+              </div>
+            </div>
+            <script>
+              const ms = document.getElementById('wd-src-1');
+              const icon = document.getElementById('src-live-icon');
+              const chips = document.getElementById('src-live-chips');
+              let pop = null;
+              let openTimer = null;
+              function ensurePop() {
+                if (!pop) {
+                  pop = document.createElement('div');
+                  pop.setAttribute('data-automation-id', 'activeListContainer');
+                  pop.setAttribute('role', 'listbox');
+                  document.body.appendChild(pop);
+                }
+                return pop;
+              }
+              function renderCategories() {
+                const p = ensurePop();
+                p.innerHTML = '';
+                ['Job Board', 'Social Media'].forEach((cat, idx) => {
+                  const mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+                  const leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-src-1');
+                  const opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.textContent = cat;
+                  opt.addEventListener('click', () => {
+                    p.innerHTML = '<div data-automation-id="promptOption">Loading...</div>';
+                    setTimeout(renderLeaves, 550);
+                  });
+                  leaf.appendChild(opt);
+                  mi.appendChild(leaf);
+                  p.appendChild(mi);
+                });
+              }
+              function renderLeaves() {
+                const p = ensurePop();
+                p.innerHTML = '';
+                ['LinkedIn', 'Indeed'].forEach((item, idx) => {
+                  const mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+                  const leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-src-1');
+                  const rWrap = document.createElement('div');
+                  rWrap.setAttribute('data-automation-id', 'radioBtn');
+                  const r = document.createElement('input');
+                  r.type = 'radio';
+                  r.setAttribute('aria-checked', 'false');
+                  rWrap.appendChild(r);
+                  const opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.textContent = item;
+                  const commit = () => {
+                    r.checked = true;
+                    r.setAttribute('aria-checked', 'true');
+                    const li = document.createElement('li');
+                    li.innerHTML = '<div data-automation-id="selectedItem"><p data-automation-id="promptOption">' + item + '</p></div>';
+                    chips.appendChild(li);
+                    p.remove();
+                    pop = null;
+                  };
+                  r.addEventListener('click', commit);
+                  leaf.append(rWrap, opt);
+                  mi.appendChild(leaf);
+                  p.appendChild(mi);
+                });
+              }
+              icon.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openTimer = setTimeout(renderCategories, 350);
+              });
+              // Clicking container while menu is opening toggles it closed (real Workday trap!)
+              ms.addEventListener('click', () => {
+                if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+                if (pop) { pop.remove(); pop = null; }
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_async.add_script_tag(path=str(EXT / "src" / name))
+        async_fields = await p_async.evaluate("() => { window.__s = window.__TA.scrape(); return window.__s.fields; }")
+        async_resp = client.post("/api/autofill/resolve", json={"url": url, "fields": async_fields}).json()
+        async_res = await p_async.evaluate(
+            """async (fills) => {
+                 const r = await window.__TA.applyFills(fills, window.__s.elements, null);
+                 return {
+                   applied: r.applied.length,
+                   failed: r.failed.length,
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')].map(n => n.textContent.trim()),
+                 };
+               }""",
+            async_resp["fills"],
+        )
+        check("async cascading How Did You Hear + radio row#1 aria-selected=true commits LinkedIn",
+              async_res["chips"], ["LinkedIn"])
+        check("async cascading How Did You Hear no failure", async_res["failed"], 0)
+
+        # Case 2: Search-only How Did You Hear About Us?* (bare click opens nothing; Enter search returns leaf).
+        p_search = await browser.new_page()
+        await p_search.set_content(
+            """<!doctype html><body>
+            <div data-automation-id="formField-source">
+              <label for="src-s-in">How Did You Hear About Us?*</label>
+              <div id="wd-src-2" data-automation-id="multiSelectContainer">
+                <ul role="listbox" data-automation-id="selectedItemList" id="src-s-chips"></ul>
+                <input id="src-s-in" data-automation-id="searchBox" placeholder="Search" />
+              </div>
+            </div>
+            <script>
+              const inp = document.getElementById('src-s-in');
+              const chips = document.getElementById('src-s-chips');
+              let pop = null;
+              inp.addEventListener('keydown', (e) => {
+                if (e.key !== 'Enter') return;
+                const q = (inp.value || '').trim().toLowerCase();
+                if (!q) return; // bare Enter returns nothing; requires typed query!
+                setTimeout(() => {
+                  if (!pop) {
+                    pop = document.createElement('div');
+                    pop.setAttribute('data-automation-id', 'activeListContainer');
+                    pop.setAttribute('role', 'listbox');
+                    document.body.appendChild(pop);
+                  }
+                  pop.innerHTML = '';
+                  const label = q.includes('website') ? 'Company Career Site' : 'LinkedIn Job Post';
+                  const mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-selected', 'true');
+                  const leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-src-2');
+                  const r = document.createElement('input');
+                  r.type = 'radio';
+                  r.setAttribute('aria-checked', 'false');
+                  const opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.textContent = label;
+                  const commit = () => {
+                    r.checked = true;
+                    r.setAttribute('aria-checked', 'true');
+                    const li = document.createElement('li');
+                    li.innerHTML = '<div data-automation-id="selectedItem">' + label + '</div>';
+                    chips.appendChild(li);
+                    pop.remove();
+                    pop = null;
+                  };
+                  opt.addEventListener('click', commit);
+                  r.addEventListener('click', commit);
+                  leaf.append(r, opt);
+                  mi.appendChild(leaf);
+                  pop.appendChild(mi);
+                }, 150);
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_search.add_script_tag(path=str(EXT / "src" / name))
+        s_fields = await p_search.evaluate("() => { window.__s = window.__TA.scrape(); return window.__s.fields; }")
+        s_resp = client.post("/api/autofill/resolve", json={"url": url, "fields": s_fields}).json()
+        s_res = await p_search.evaluate(
+            """async (fills) => {
+                 const r = await window.__TA.applyFills(fills, window.__s.elements, null);
+                 return {
+                   applied: r.applied.length,
+                   failed: r.failed.length,
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')].map(n => n.textContent.trim()),
+                   leftover: document.getElementById('src-s-in').value,
+                 };
+               }""",
+            s_resp["fills"],
+        )
+        check("search-only How Did You Hear selects returned leaf", len(s_res["chips"]), 1)
+        check("search-only How Did You Hear clears search input", s_res["leftover"], "")
+        check("search-only How Did You Hear no failure", s_res["failed"], 0)
+
+        # Case 3: Bare <input data-automation-id="searchBox" placeholder="Search"> for How Did You Hear resolves as combobox + pick_first=True.
+        bare_resp = client.post(
+            "/api/autofill/resolve",
+            json={
+                "url": url,
+                "fields": [{
+                    "idx": "0", "selector": "#src", "tag": "input", "type": "text",
+                    "automation": "searchBox", "placeholder": "Search",
+                    "label": "How Did You Hear About Us?*", "role": "",
+                }],
+            },
+        ).json()
+        check("bare searchBox How Did You Hear resolves as combobox", bare_resp["fills"][0]["action"], "combobox")
+        check("bare searchBox How Did You Hear sets pick_first=True", bare_resp["fills"][0]["pick_first"], True)
         await browser.close()
 
 

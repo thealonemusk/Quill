@@ -441,6 +441,16 @@ def test_autofill_resolver(profile: ApplicantProfile) -> None:
               tag="button", type="", role="combobox", label="Country", value="India",
           ).action, "skip")
 
+    # Bare Workday <input data-automation-id="searchBox" placeholder="Search">
+    # for How Did You Hear About Us?* must resolve as combobox + pick_first=True
+    # (never action="text", which would only type and never select).
+    how_heard_search = resolve_field(
+        tag="input", type="text", role="", automation="searchBox",
+        placeholder="Search", label="How Did You Hear About Us?*",
+    )
+    check("bare Workday searchBox How Did You Hear -> combobox", how_heard_search.action, "combobox")
+    check("bare Workday searchBox How Did You Hear -> pick_first", how_heard_search.pick_first, True)
+
 
 def main() -> int:
     profile = load_profile()
