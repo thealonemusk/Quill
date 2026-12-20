@@ -4632,6 +4632,48 @@ async def run_auto_next_page() -> None:
         blockers = await p_pre.evaluate("() => window.__TA.pageBlockers()")
         check("pre-existing errorMessage detected as blocker", blockers["ok"], False)
 
+        # ── Scenario 6: next step renders its fields late; auto-next waits and fills it ──
+        p_late = await browser.new_page()
+        p_late.on("pageerror", lambda e: errors.append(str(e)))
+        await p_late.set_content("""<!doctype html><body>
+          <div id="wizard">
+            <div data-automation-id="progressBarActiveStep">Step 1 of 3 My Information</div>
+            <h1>My Information</h1>
+            <label for="l-first">First Name*</label><input id="l-first" type="text" required />
+            <button id="next-btn" type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+          </div>
+          <script>
+            window.__step = 1;
+            document.getElementById('next-btn').addEventListener('click', () => {
+              window.__step = 2;
+              document.getElementById('wizard').innerHTML = `
+                <div data-automation-id="progressBarActiveStep">Step 2 of 3 My Experience</div>
+                <h1>My Experience</h1>
+                <div id="late-slot"></div>
+                <button type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>`;
+              setTimeout(() => {
+                document.getElementById('late-slot').innerHTML =
+                  '<label for="l-city">City*</label><input id="l-city" type="text" required />';
+              }, 250);
+            });
+          </script>
+        </body>""")
+        await p_late.evaluate(wire_mock_chrome(resolve_js))
+        await p_late.evaluate("() => { window.__store.autoNextPage = true; }")
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await p_late.add_script_tag(path=str(EXT / "src" / name))
+        await p_late.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await p_late.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        scraped_labels = await p_late.evaluate("() => window.__TA.scrape(null).fields.map((f) => f.label || '')")
+        check("widget controls are not scraped as form fields",
+              any("auto next" in l.lower() for l in scraped_labels), False)
+        await p_late.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await p_late.wait_for_function(
+            "() => window.__step === 2 && document.getElementById('l-city') && document.getElementById('l-city').value === 'Noida'",
+            timeout=4000)
+        check("late-rendered next step is auto-filled",
+              await p_late.evaluate("() => document.getElementById('l-city').value"), "Noida")
+
         check("no page errors", errors, [])
         await browser.close()
 

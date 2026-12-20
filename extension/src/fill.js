@@ -2616,6 +2616,7 @@
     }
     return false;
   }
+  TA.isFinalOrSubmitPage = isFinalOrSubmitPage;
 
   /**
    * Locate a safe intermediate-step Next / Save & Continue button.

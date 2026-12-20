@@ -81,7 +81,9 @@
     out.push(...nodes);
     let hosts = [];
     try {
-      hosts = Array.from(root.querySelectorAll("*")).filter((el) => el.shadowRoot);
+      hosts = Array.from(root.querySelectorAll("*")).filter(
+        (el) => el.shadowRoot && el.id !== "Quill-widget-host"
+      );
     } catch (e) {
       hosts = [];
     }

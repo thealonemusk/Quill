@@ -476,6 +476,45 @@
     return new Promise((r) => setTimeout(r, ms));
   }
 
+  function pageHasFormInputs() {
+    return (
+      (TA.scrape && TA.scrape(null).fields.length > 0) ||
+      Boolean(TA.hasExpandableSections && TA.hasExpandableSections()) ||
+      Boolean(TA.hasUploadedResume && TA.hasUploadedResume(document))
+    );
+  }
+
+  // SPA steps and full page loads often swap the heading before the fields
+  // exist. Acting on the first render with no inputs either stops the chain
+  // at a fieldless step or clicks Next again before the step is ready.
+  async function waitForFormInputs(chain, timeoutMs) {
+    const pollMs = TA.autoNextPollMs != null ? TA.autoNextPollMs : 250;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (chain.stopped || !state.autoNext) return false;
+      if (isPageLoading()) {
+        await sleepMs(pollMs);
+        continue;
+      }
+      if (pageHasFormInputs()) return true;
+      await sleepMs(pollMs);
+    }
+    return pageHasFormInputs();
+  }
+
+  async function resumeChain(chain) {
+    const st = TA.detectStage ? TA.detectStage() : { stage: "form", step: "" };
+    if (st.stage !== "form") return;
+    if (TA.isFinalOrSubmitPage && TA.isFinalOrSubmitPage()) {
+      TA.widget.message("Reached the final review step — check your answers before you submit.", "info");
+      return;
+    }
+    const waitMs = TA.autoNextWaitMs != null ? TA.autoNextWaitMs : 15000;
+    if (!pageHasFormInputs() && !(await waitForFormInputs(chain, waitMs))) return;
+    if (chain.stopped || !state.autoNext || state.busy) return;
+    runAll({ overwrite: false, _chain: chain });
+  }
+
   function maybeAutoAdvance(totals, notes) {
     const chain = state.autoChain;
     if (!isTop || !state.autoNext || !chain || chain.stopped || totals.isSection) {
@@ -625,14 +664,22 @@
         return;
       }
 
-      const hasInputs =
-        (TA.scrape && TA.scrape(null).fields.length > 0) ||
-        Boolean(TA.hasExpandableSections && TA.hasExpandableSections()) ||
-        Boolean(TA.hasUploadedResume && TA.hasUploadedResume(document));
+      const final = !!(TA.isFinalOrSubmitPage && TA.isFinalOrSubmitPage());
+      const hasInputs = final ? false : await waitForFormInputs(chain, waitMs);
+      if (chain.stopped || !state.autoNext) {
+        cancelAutoChain("Stopped auto-advance.");
+        return;
+      }
       if (!hasInputs) {
         state.autoChain = null;
         TA.widget.setBusy(false);
-        TA.widget.message("Reached the final review step — check your answers before you submit.", "info");
+        const finalNow = final || !!(TA.isFinalOrSubmitPage && TA.isFinalOrSubmitPage());
+        TA.widget.message(
+          finalNow
+            ? "Reached the final review step — check your answers before you submit."
+            : "Page did not advance — check this step and continue manually.",
+          "info"
+        );
         return;
       }
 
@@ -1173,13 +1220,7 @@
       if (!enabled) return;
       const resumed = consumeChainSession();
       if (!resumed || state.busy) return;
-      const st = TA.detectStage ? TA.detectStage() : { stage: "form", step: "" };
-      if (st.stage !== "form") return;
-      const hasInputs =
-        (TA.scrape && TA.scrape(null).fields.length > 0) ||
-        Boolean(TA.hasExpandableSections && TA.hasExpandableSections()) ||
-        Boolean(TA.hasUploadedResume && TA.hasUploadedResume(document));
-      if (hasInputs) runAll({ overwrite: false, _chain: resumed });
+      resumeChain(resumed);
     });
     send({ type: "ping" }).then((reply) => {
       if (reply.ok) {
