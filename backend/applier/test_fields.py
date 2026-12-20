@@ -28,6 +28,7 @@ from backend.applier.fields import (  # noqa: E402
     match_field_key,
     match_question_key,
     pick_option,
+    pick_option_for_key,
     resolve_value,
 )
 from backend.applier.profile import ApplicantProfile, load_profile  # noqa: E402
@@ -170,6 +171,8 @@ def test_work_auth(profile: ApplicantProfile) -> None:
 def test_still_answers(profile: ApplicantProfile) -> None:
     section("Normal answers survive")
     check("First Name", resolve_value(profile, "First Name"), profile.first_name)
+    check("Preferred First Name", resolve_value(profile, "Preferred First Name"), profile.first_name)
+    check("Preferred Last Name", resolve_value(profile, "Preferred Last Name"), profile.last_name)
     check("Phone number", resolve_value(profile, "Phone number"), profile.phone_e164())
     check("State", resolve_value(profile, "State"), profile.state)
     check("Veteran status", resolve_value(profile, "Veteran Status"), profile.veteran)
@@ -177,6 +180,16 @@ def test_still_answers(profile: ApplicantProfile) -> None:
     check("honeypot is skipped", is_skip_field("Leave this field blank", "hp", ""), True)
     check("beecatcher is skipped", is_skip_field("", "", "", "beecatcher"), True)
     check("a real field is not skipped", is_skip_field("First Name", "first_name", "given-name"), False)
+    check(
+        "major fallback picks Computer and Information Science",
+        pick_option_for_key(["Biology", "Computer and Information Science", "History"], "Computer Science", "major"),
+        "Computer and Information Science",
+    )
+    check(
+        "major fallback picks Computer Engineer",
+        pick_option_for_key(["Biology", "Computer Engineer", "History"], "Computer Science", "major"),
+        "Computer Engineer",
+    )
 
 
 # ── Browser: _committed, _typeahead, Lever checkboxes ────────────────────────
@@ -273,6 +286,32 @@ async def browser_checks() -> None:
             check("required non-marketing box ticked", state.get("retention"), True)
             check("optional non-consent box untouched", state.get("optional_other"), False)
             (adapters.LOG_DIR / f"{job_id}.png").unlink(missing_ok=True)
+
+            section("workday._fill_form_blocks — skips honeypots and preserves filled values")
+            await page.set_content("""
+                <div data-automation-id="formField-beecatcher">
+                  <label>First Name</label>
+                  <input data-automation-id="beecatcher" name="beecatcher" value="">
+                </div>
+                <div data-automation-id="formField-company">
+                  <label>Company Name</label>
+                  <input name="company" value="Denr Financial Services">
+                </div>
+                <div data-automation-id="formField-city">
+                  <label>City</label>
+                  <input name="city" value="">
+                </div>
+            """)
+            prof = load_profile()
+            await workday._fill_form_blocks(page, prof, "Software Engineer", "Acme")
+            vals = await page.evaluate(
+                "({bee: document.querySelector('[name=beecatcher]').value, "
+                "co: document.querySelector('[name=company]').value, "
+                "city: document.querySelector('[name=city]').value})"
+            )
+            check("beecatcher honeypot left blank", vals["bee"], "")
+            check("already-filled company preserved", vals["co"], "Denr Financial Services")
+            check("empty city still filled", vals["city"], prof.city)
         finally:
             await browser.close()
 
@@ -346,6 +385,73 @@ def test_consent() -> None:
         check(f"consent {label[:40]!r}", is_consent_label(label), want)
 
 
+def test_autofill_resolver(profile: ApplicantProfile) -> None:
+    section("Autofill resolver — phone questions not stuffed, parenthetical skills deduped")
+    from backend.api.autofill import ScrapedField, _resolve_one
+
+    def resolve_field(**kw):
+        defaults = dict(idx="0", selector="#f", tag="input", type="text")
+        defaults.update(kw)
+        return _resolve_one(profile, ScrapedField(**defaults), "Software Engineer", "Acme", False)
+
+    check("checkbox 'May we contact you by phone?' skipped",
+          resolve_field(type="checkbox", label="May we contact you by phone?").action, "skip")
+    check("text 'May we contact you by phone?' skipped",
+          resolve_field(label="May we contact you by phone?").action, "skip")
+    check("text 'Best time for a phone screen?' skipped",
+          resolve_field(label="Best time for a phone screen?").action, "skip")
+    check("Phone Extension skipped",
+          resolve_field(label="Phone Extension").action, "skip")
+    check("Phone Ext. skipped",
+          resolve_field(label="Phone Ext.").action, "skip")
+    check("Phone Number still fills",
+          resolve_field(label="Phone Number").value, profile.phone_national() or profile.phone_e164())
+    check("Phone Device Type still answers Mobile",
+          resolve_field(tag="button", type="", role="combobox", label="Phone Device Type").value, "Mobile")
+    check("Country Phone Code still answers country code",
+          resolve_field(tag="button", type="", role="combobox", label="Country Phone Code").value,
+          profile.phone_country_code or profile.phone_country)
+
+    skills_fill = resolve_field(
+        tag="div", type="", role="combobox",
+        automation="multiSelectContainer",
+        label="Type to Add Skills",
+        value="C (Programming Language), Structured Query Language (SQL), Python",
+    )
+    sent_lower = {s.lower() for s in (skills_fill.values or [])}
+    check("parenthetical 'C (Programming Language)' dedupes C", "c" in sent_lower, False)
+    check("parenthetical '... (SQL)' dedupes SQL", "sql" in sent_lower, False)
+    check("exact 'Python' deduped", "python" in sent_lower, False)
+
+    # Pre-filled text inputs and textareas are replaced even when overwrite=False;
+    # unknown text fields and pre-filled dropdowns stay untouched.
+    check("pre-filled First Name text replaced (overwrite=False)",
+          resolve_field(label="First Name", value="OldName").value, profile.first_name)
+    check("pre-filled Role Description textarea replaced (overwrite=False)",
+          resolve_field(
+              tag="textarea", type="textarea", label="Role Description",
+              value="Stale description from last application",
+              section_kind="experience", section_index=1,
+          ).action, "text")
+    check("pre-filled unknown text field NOT erased",
+          resolve_field(label="Why do you want to join Acme?", value="Keep my custom answer").action,
+          "skip")
+    check("pre-filled dropdown still skipped when overwrite=False",
+          resolve_field(
+              tag="button", type="", role="combobox", label="Country", value="India",
+          ).action, "skip")
+
+    # Bare Workday <input data-automation-id="searchBox" placeholder="Search">
+    # for How Did You Hear About Us?* must resolve as combobox + pick_first=True
+    # (never action="text", which would only type and never select).
+    how_heard_search = resolve_field(
+        tag="input", type="text", role="", automation="searchBox",
+        placeholder="Search", label="How Did You Hear About Us?*",
+    )
+    check("bare Workday searchBox How Did You Hear -> combobox", how_heard_search.action, "combobox")
+    check("bare Workday searchBox How Did You Hear -> pick_first", how_heard_search.pick_first, True)
+
+
 def main() -> int:
     profile = load_profile()
     test_consent()
@@ -355,6 +461,7 @@ def main() -> int:
     test_question_keys(profile)
     test_work_auth(profile)
     test_still_answers(profile)
+    test_autofill_resolver(profile)
     if "--no-browser" not in sys.argv:
         asyncio.run(browser_checks())
     print()

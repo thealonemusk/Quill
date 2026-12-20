@@ -15,6 +15,9 @@
     .panel {
       position: fixed; right: 20px; bottom: 20px; z-index: 2147483647;
       width: 304px;
+      max-height: calc(100vh - 32px);
+      display: flex;
+      flex-direction: column;
       border-radius: 22px;
       overflow: hidden;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -22,9 +25,11 @@
       -webkit-font-smoothing: antialiased;
     }
     * { box-sizing: border-box; font-family: inherit; }
-    .panel.collapsed { width: auto; }
+    [hidden] { display: none !important; }
+    .panel.collapsed { width: auto; max-height: none; }
 
     .head {
+      flex: 0 0 auto;
       display: flex; align-items: center; gap: 8px;
       padding: 11px 12px; cursor: grab; user-select: none;
       border-bottom: 1px solid var(--border);
@@ -49,7 +54,12 @@
     }
     .icon-btn:hover { background: var(--surface-2); color: var(--text-primary); }
 
-    .body { padding: 12px; display: grid; gap: 10px; }
+    .body {
+      flex: 1 1 auto; min-height: 0;
+      overflow-y: auto; overscroll-behavior: contain;
+      padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .body > * { flex-shrink: 0; }
     .panel.collapsed .body { display: none; }
 
     .job { font-size: 12px; color: var(--text-secondary); }
@@ -61,7 +71,7 @@
     }
 
     .step {
-      justify-self: start; padding: 3px 8px; border-radius: 6px;
+      align-self: flex-start; padding: 3px 8px; border-radius: 6px;
       background: var(--surface-2); color: var(--text-secondary);
       font-size: 10.5px; font-weight: 600;
     }
@@ -82,8 +92,37 @@
       border: 1px solid var(--border);
     }
     .btn.ghost:hover:not(:disabled) { background: var(--surface-3); }
+    .btn.danger {
+      background: var(--danger-bg); color: var(--danger);
+      border: 1px solid var(--danger-border);
+    }
+    .btn.danger:hover:not(:disabled) { filter: brightness(0.95); }
     .row { display: flex; gap: 6px; }
     .row .btn { flex: 1; }
+
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; border-radius: 10px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      cursor: pointer; user-select: none; font-size: 12px; color: var(--text-secondary);
+    }
+    .toggle-row:hover { color: var(--text-primary); }
+    .toggle-row input { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }
+    .toggle-track {
+      position: relative; width: 30px; height: 17px; border-radius: 999px; flex: none;
+      background: var(--surface-3); border: 1px solid var(--border);
+      transition: background .15s ease, border-color .15s ease;
+    }
+    .toggle-thumb {
+      position: absolute; top: 1px; left: 1px; width: 13px; height: 13px; border-radius: 50%;
+      background: var(--text-primary); transition: transform .15s ease;
+    }
+    .toggle-row input:checked + .toggle-track {
+      background: var(--accent); border-color: var(--accent);
+    }
+    .toggle-row input:checked + .toggle-track .toggle-thumb {
+      transform: translateX(13px); background: var(--on-signal);
+    }
 
     .stats { display: flex; gap: 6px; }
     .stat {
@@ -109,7 +148,11 @@
     }
     .todo-item:hover { border-color: var(--warning); }
 
-    .msg { font-size: 11.5px; padding: 8px 10px; border-radius: 8px; }
+    .msg {
+      font-size: 11.5px; padding: 8px 10px; border-radius: 8px;
+      max-height: 140px; overflow-y: auto;
+      overflow-wrap: anywhere; word-break: break-word;
+    }
     .msg.err {
       background: var(--danger-bg); color: var(--danger);
       border: 1px solid var(--danger-border);
@@ -142,8 +185,14 @@
         <div class="job" data-job></div>
         <div class="step" data-step hidden></div>
         <button class="btn primary" data-fill>Autofill</button>
+        <button class="btn danger" data-stop hidden>Stop filling</button>
         <button class="btn ghost" data-fill-section title="Fill only one part of this form">Fill a section</button>
         <button class="btn ghost" data-tailor title="Tailor your resume to this job's description. Select the description first if it isn't found.">Tailor resume</button>
+        <label class="toggle-row" title="After a clean autofill (no errors or missing required fields), click Next / Save &amp; Continue and keep filling the next step. Never clicks Submit.">
+          <span class="toggle-label">Auto next page</span>
+          <input type="checkbox" data-auto-next />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        </label>
         <div class="actions" data-actions-gate hidden></div>
         <div data-results hidden>
           <div class="stats">
@@ -163,9 +212,21 @@
     </div>
   `;
 
+  function runtimeUrl(path) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id && chrome.runtime.getURL) {
+        return chrome.runtime.getURL(path);
+      }
+    } catch (e) {
+    /* extension context invalidated after reload */
+    }
+    return "";
+  }
+
   let tokenCss = "";
-  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getURL) {
-    fetch(chrome.runtime.getURL("tokens.css"))
+  const tokensUrl = runtimeUrl("tokens.css");
+  if (tokensUrl) {
+    fetch(tokensUrl)
       .then((res) => res.text())
       .then((css) => {
         tokenCss = css;
@@ -205,8 +266,9 @@
     const wrap = document.createElement("div");
     wrap.innerHTML = HTML;
     const mark = wrap.querySelector(".bolt");
-    if (mark && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getURL) {
-      mark.src = chrome.runtime.getURL("icons/icon32.png");
+    const iconUrl = mark ? runtimeUrl("icons/icon32.png") : "";
+    if (mark && iconUrl) {
+      mark.src = iconUrl;
     }
     root.appendChild(wrap);
     (document.body || document.documentElement).appendChild(host);
@@ -218,8 +280,10 @@
       job: q("[data-job]"),
       dot: q("[data-dot]"),
       fill: q("[data-fill]"),
+      stop: q("[data-stop]"),
       fillSection: q("[data-fill-section]"),
       tailor: q("[data-tailor]"),
+      autoNext: q("[data-auto-next]"),
       gate: q("[data-actions-gate]"),
       step: q("[data-step]"),
       results: q("[data-results]"),
@@ -238,6 +302,8 @@
     el.toggle.addEventListener("click", () => {
       const collapsed = el.panel.classList.toggle("collapsed");
       el.toggle.textContent = collapsed ? "+" : "–";
+      el.toggle.title = collapsed ? "Expand" : "Collapse";
+      clampToViewport();
     });
     // Closing clears `host` too. Leaving it set meant `build` returned early
     // forever after, so Show could never bring the panel back, while every
@@ -247,6 +313,26 @@
       if (onClose) onClose();
     });
     makeDraggable();
+  }
+
+  // Keep the header (drag bar, minimize, close) reachable even after a tall
+  // error or todo list expands a dragged panel, or the window shrinks.
+  function clampToViewport() {
+    if (!el.panel) return;
+    if (!el.panel.style.top) {
+      el.panel.style.maxHeight = "";
+      return;
+    }
+    const vh = window.innerHeight || 600;
+    const vw = window.innerWidth || 800;
+    const rect = el.panel.getBoundingClientRect();
+    const top = Math.max(8, Math.min(vh - 48, rect.top));
+    const left = Math.max(4, Math.min(vw - 60, rect.left));
+    el.panel.style.top = `${top}px`;
+    el.panel.style.left = `${left}px`;
+    el.panel.style.maxHeight = el.panel.classList.contains("collapsed")
+      ? ""
+      : `${Math.max(120, vh - top - 12)}px`;
   }
 
   // Drag state lives here, and the window listeners are added once: the panel
@@ -268,13 +354,17 @@
     window.addEventListener("mousemove", (e) => {
       if (!dragging || !el.panel) return;
       const x = Math.max(4, Math.min(window.innerWidth - 60, originX + e.clientX - startX));
-      const y = Math.max(4, Math.min(window.innerHeight - 40, originY + e.clientY - startY));
+      const y = Math.max(8, Math.min(window.innerHeight - 48, originY + e.clientY - startY));
       el.panel.style.left = `${x}px`;
       el.panel.style.top = `${y}px`;
       el.panel.style.right = "auto";
       el.panel.style.bottom = "auto";
+      el.panel.style.maxHeight = el.panel.classList.contains("collapsed")
+        ? ""
+        : `${Math.max(120, window.innerHeight - y - 12)}px`;
     });
     window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("resize", clampToViewport);
   }
 
   TA.widget = {
@@ -289,11 +379,17 @@
       if (wired) return false;
       wired = true;
       el.fill.addEventListener("click", handlers.onFill);
+      if (handlers.onStop) {
+        el.stop.addEventListener("click", handlers.onStop);
+      }
       if (handlers.onFillSection) {
         el.fillSection.addEventListener("click", handlers.onFillSection);
       }
       if (handlers.onTailor) {
         el.tailor.addEventListener("click", handlers.onTailor);
+      }
+      if (handlers.onAutoNextChange && el.autoNext) {
+        el.autoNext.addEventListener("change", () => handlers.onAutoNextChange(!!el.autoNext.checked));
       }
       el.refill.addEventListener("click", handlers.onRefill);
       el.applied.addEventListener("click", handlers.onApplied);
@@ -312,6 +408,11 @@
       if (!host || !el.tailor) return;
       el.tailor.disabled = !!on;
       el.tailor.textContent = label || (on ? "Tailoring…" : "Tailor resume");
+    },
+
+    setAutoNext(on) {
+      if (!host || !el.autoNext) return;
+      el.autoNext.checked = !!on;
     },
 
     setBackend(up, detail) {
@@ -356,13 +457,28 @@
         el.gate.hidden = true;
         el.gate.innerHTML = "";
       }
+      clampToViewport();
     },
 
-    setBusy(busy, label) {
+    setBusy(busy, label, canStop) {
       if (!host) return;
       el.fill.disabled = busy;
+      el.fillSection.disabled = busy;
       el.refill.disabled = busy;
       el.fill.textContent = busy ? label || "Filling…" : "Autofill";
+      if (el.stop) {
+        el.stop.hidden = !(busy && canStop !== false);
+        el.stop.disabled = false;
+        el.stop.textContent = "Stop filling";
+      }
+      clampToViewport();
+    },
+
+    setStopping() {
+      if (!host || !el.stop) return;
+      el.stop.disabled = true;
+      el.stop.textContent = "Stopping…";
+      el.fill.textContent = "Stopping…";
     },
 
     showResults({ filled, low, todo }) {
@@ -373,6 +489,7 @@
       el.nLow.textContent = low;
       el.nTodo.textContent = todo;
       el.fill.textContent = "Autofill";
+      clampToViewport();
     },
 
     showTodo(labels) {
@@ -386,6 +503,7 @@
         btn.addEventListener("click", () => this.onTodoClick && this.onTodoClick(label));
         el.todo.appendChild(btn);
       });
+      clampToViewport();
     },
 
     message(text, kind) {
@@ -393,6 +511,7 @@
       el.msg.hidden = !text;
       el.msg.className = `msg ${kind || "info"}`;
       el.msg.innerHTML = text || "";
+      clampToViewport();
     },
 
     setAppliedLabel(text) {

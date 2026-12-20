@@ -122,7 +122,7 @@ async def run_unit() -> None:
         check("phone country code is separate", dom["wd_phone"].startswith("+"), False)
         check("country dropdown", dom["wd_country"], "India")
         check("phone device type", dom["wd_phone_type"], "Mobile")
-        check("source multiselect", dom["wd_source"], "Company Website")
+        check("source multiselect", dom["wd_source"], "LinkedIn")
         check("sponsorship", dom["wd_sponsor"], "No")
         check("work authorization", dom["wd_auth"], "Yes")
         check("resume upload", dom["wd_resume"], "!")
@@ -134,9 +134,9 @@ async def run_unit() -> None:
 
         print("\nGreenhouse — native selects and a react-select combobox")
         check("school select", dom["gh_school"], "National Institute")
-        check("degree select", dom["gh_degree"], "B.Tech")
+        check("degree select", dom["gh_degree"], "Bachelor's Degree")
         check("gender select", dom["gh_gender"], "Decline")
-        check("how-heard combobox", dom["gh_hear"], "Company website")
+        check("how-heard combobox", dom["gh_hear"], "LinkedIn")
         check("date input is ISO", len(dom["gh_start"]), 10)
         check("consent checkbox", dom["gh_consent"], True)
         check("resume upload", dom["gh_resume"], "!")
@@ -243,7 +243,7 @@ async def run_sections() -> None:
         check("entry 2 is the 2nd job", dom["e2_title"], "Software Developer Intern")
         check("entry 2 company", dom["e2_company"], "Denr")
         check("education school", dom["school"], "National Institute")
-        check("education degree", dom["degree"], "B.Tech")
+        check("education degree", dom["degree"], "Bachelor's Degree")
         check("education field", dom["field"], "Computer Science")
         check("education gpa", dom["gpa"], "7.79")
         check("website 1 = linkedin", dom["w1"], "linkedin.com")
@@ -1532,6 +1532,26 @@ async def run_widget_lifecycle() -> None:
         check("show after close rebuilds", out["reopened"], True)
         check("rebuilt panel is wired once", out["total"], 2)
         check("one panel on the page", out["hosts"], 1)
+
+        # Reloading the extension invalidates chrome.runtime.getURL on open tabs;
+        # mounting the panel must not throw Extension context invalidated.
+        inv = await page.evaluate(
+            """() => {
+                 window.chrome = {
+                   runtime: {
+                     id: 'ext',
+                     getURL() { throw new Error('Extension context invalidated.'); },
+                   },
+                 };
+                 const host = document.getElementById('Quill-widget-host');
+                 if (host) host.shadowRoot.querySelector('[data-close]').click();
+                 const ok = window.__TA.widget.mount({
+                   onFill() {}, onRefill() {}, onApplied() {}, onTodoClick() {},
+                 });
+                 return { ok, mounted: window.__TA.widget.isMounted() };
+               }"""
+        )
+        check("mount survives invalidated chrome.runtime.getURL", inv["ok"] and inv["mounted"], True)
         await browser.close()
 
 
@@ -1944,6 +1964,1195 @@ async def run_integration() -> None:
             httpd.shutdown()
 
 
+# ── New regressions: widget overflow, Lever form, Workday Skills variants ────
+
+LEVER_FORM_HTML = """
+<!doctype html><meta charset="utf-8"><title>Backend Engineer — Acme | Lever</title><body>
+  <form id="application-form">
+    <div class="section page-centered application-form">
+      <h4>Submit your application</h4>
+      <ul>
+        <li class="application-question resume">
+          <label>
+            <div class="application-label">Resume/CV<span class="required">✱</span></div>
+            <div class="application-field">
+              <a href="#" class="postings-btn visible-resume-upload">
+                <span class="default-label">ATTACH RESUME/CV</span>
+                <input class="application-file-input invisible-resume-upload" id="resume-upload-input"
+                       name="resume" type="file" style="opacity:0;width:1px;height:1px">
+              </a>
+            </div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Full name<span class="required">✱</span></div>
+            <div class="application-field"><input id="lv-name" type="text" name="name" required></div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Email<span class="required">✱</span></div>
+            <div class="application-field"><input id="lv-email" type="email" name="email" required></div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">
+              <div class="text">Phone<span class="required">✱</span></div>
+              <div class="description">Include country code if outside the US</div>
+            </div>
+            <div class="application-field"><input id="lv-phone" type="text" name="phone" required></div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Current location</div>
+            <div class="application-field">
+              <input id="location-input" class="location-input" type="text" name="location" autocomplete="off">
+              <input id="selected-location" type="hidden" name="selectedLocation">
+              <div class="dropdown-results" id="loc-results" style="display:none"></div>
+            </div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Current company</div>
+            <div class="application-field"><input id="lv-org" type="text" name="org"></div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">LinkedIn URL</div>
+            <div class="application-field"><input id="lv-li" type="text" name="urls[LinkedIn]"></div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">GitHub URL</div>
+            <div class="application-field"><input id="lv-gh" type="text" name="urls[GitHub]"></div>
+          </label>
+        </li>
+        <li class="application-question">
+          <label>
+            <div class="application-label">Website</div>
+            <div class="application-field"><input id="lv-web" type="text" name="urls[Portfolio]"></div>
+          </label>
+        </li>
+        <li class="application-question custom-question">
+          <label>
+            <div class="application-label">
+              <div class="text">Country<span class="required">✱</span></div>
+            </div>
+            <div class="application-field">
+              <select id="lv-country" name="cards[c1][field0]" required>
+                <option value="">Select ...</option>
+                <option value="Afghanistan">Afghanistan</option>
+                <option value="Australia">Australia</option>
+                <option value="Canada">Canada</option>
+                <option value="Germany">Germany</option>
+                <option value="India">India</option>
+                <option value="United Kingdom">United Kingdom</option>
+                <option value="United States">United States</option>
+              </select>
+            </div>
+          </label>
+        </li>
+        <li class="application-question custom-question">
+          <div class="application-label">
+            <div class="text">Will you now or in the future require sponsorship?<span class="required">✱</span></div>
+          </div>
+          <div class="application-field">
+            <ul data-qa="multiple-choice">
+              <li><label><input type="radio" name="cards[c1][field1]" value="Yes" required><span>Yes</span></label></li>
+              <li><label><input type="radio" name="cards[c1][field1]" value="No" required><span>No</span></label></li>
+            </ul>
+          </div>
+        </li>
+      </ul>
+    </div>
+    <div class="section page-centered application-form">
+      <h4>Additional information</h4>
+      <textarea id="additional-information" name="comments"
+        placeholder="Add a cover letter or anything else you want to share."></textarea>
+    </div>
+  </form>
+  <script>
+    window.__fieldsWhenFileUploaded = null;
+    document.getElementById('resume-upload-input').addEventListener('change', function () {
+      window.__fieldsWhenFileUploaded = {
+        name: document.getElementById('lv-name').value,
+        email: document.getElementById('lv-email').value,
+      };
+    });
+    var loc = document.getElementById('location-input');
+    var results = document.getElementById('loc-results');
+    loc.addEventListener('input', function () {
+      if (!loc.value.trim()) { results.style.display = 'none'; results.innerHTML = ''; return; }
+      setTimeout(function () {
+        results.innerHTML = '';
+        ['Noida, Uttar Pradesh, India', 'Bengaluru, Karnataka, India'].forEach(function (place) {
+          var item = document.createElement('div');
+          item.className = 'dropdown-location';
+          item.textContent = place;
+          item.addEventListener('click', function () {
+            loc.value = place;
+            document.getElementById('selected-location').value = place;
+            results.style.display = 'none';
+          });
+          results.appendChild(item);
+        });
+        results.style.display = 'block';
+      }, 150);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_lever_form() -> None:
+    """Lever /apply: wrapping <label>, <select>, radios, location autocomplete, file upload order."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+
+    from backend.api.main import app
+
+    client = TestClient(app, base_url=LOCAL_API)
+    url = "https://jobs.lever.co/acme/1111-2222/apply"
+    print("\nLever /apply — wrapping labels, selects, radios, location autocomplete")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(LEVER_FORM_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        fields = await page.evaluate("() => { window.__S = window.__TA.scrape(); return window.__S.fields; }")
+        country_field = next((f for f in fields if f["id"] == "lv-country"), None)
+        phone_field = next((f for f in fields if f["id"] == "lv-phone"), None)
+        radios = [f for f in fields if f["type"] == "radio"]
+
+        # Reverting labelText() dumps every <option> into the <select>'s label.
+        check("Lever select label excludes options", (country_field or {}).get("label") == "Country", True)
+        # Reverting .application-label > .text includes the country-code description.
+        check("Lever phone label excludes description", (phone_field or {}).get("label") == "Phone", True)
+        # Reverting groupLabelFor() tags the No radio with "Yes".
+        check("Lever No radio keeps real question",
+              all("sponsorship" in (r.get("group_label") or "").lower() for r in radios) and len(radios) == 2,
+              True)
+
+        data = client.post(
+            "/api/autofill/resolve",
+            json={"url": url, "page_title": await page.title(), "fields": fields},
+        ).json()
+        resume = client.get("/api/autofill/resume").json()
+        res = await page.evaluate(
+            """async ([fills, resume]) => {
+                 const file = window.__TA.base64ToFile(resume.b64, resume.filename, resume.mime);
+                 const out = await window.__TA.applyFills(fills, window.__S.elements, file);
+                 const r = document.querySelector('input[name="cards[c1][field1]"]:checked');
+                 return {
+                   applied: out.applied.length,
+                   failed: out.failed.map(f => f.label),
+                   name: document.getElementById('lv-name').value,
+                   email: document.getElementById('lv-email').value,
+                   phone: document.getElementById('lv-phone').value,
+                   location: document.getElementById('location-input').value,
+                   selectedLocation: document.getElementById('selected-location').value,
+                   org: document.getElementById('lv-org').value,
+                   linkedin: document.getElementById('lv-li').value,
+                   github: document.getElementById('lv-gh').value,
+                   website: document.getElementById('lv-web').value,
+                   country: document.getElementById('lv-country').value,
+                   sponsor: r ? r.value : '',
+                   resume: document.getElementById('resume-upload-input').files.length,
+                   whenUploaded: window.__fieldsWhenFileUploaded,
+                 };
+               }""",
+            [data["fills"], resume],
+        )
+        check("Lever full name", res["name"], "Ashutosh")
+        check("Lever email", res["email"], "@")
+        check("Lever phone is national number", res["phone"], "9939964663")
+        check("Lever location selected", res["selectedLocation"], "Noida")
+        check("Lever current company", res["org"], "Paytm")
+        check("Lever LinkedIn", res["linkedin"], "linkedin.com")
+        check("Lever GitHub", res["github"], "github.com")
+        check("Lever Website gets portfolio, not LinkedIn", "is-a.dev" in res["website"], True)
+        check("Lever country select", res["country"], "India")
+        check("Lever sponsorship radio = No", res["sponsor"], "No")
+        check("Lever resume attached", res["resume"], 1)
+        # Reverting file-last ordering uploads resume before name/email are filled.
+        check("Lever file uploaded after text fields",
+              bool((res["whenUploaded"] or {}).get("name")) and bool((res["whenUploaded"] or {}).get("email")),
+              True)
+        check("Lever nothing failed", res["failed"], [])
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+async def run_widget_overflow() -> None:
+    """Long errors must never push the widget header / minimize button off-screen."""
+    from playwright.async_api import async_playwright
+
+    print("\nWidget layout — tall errors stay scrollable and header stays reachable")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page(viewport={"width": 1024, "height": 560})
+        await page.set_content("<!doctype html><body></body>")
+        await page.add_script_tag(path=str(EXT / "src" / "widget.js"))
+
+        out = await page.evaluate(
+            """() => {
+                 const W = window.__TA.widget;
+                 W.mount({ onFill() {}, onRefill() {}, onApplied() {}, onTodoClick() {} });
+                 const host = document.getElementById('Quill-widget-host');
+                 const sr = host.shadowRoot;
+                 const panel = sr.querySelector('.panel');
+                 const toggle = sr.querySelector('[data-toggle]');
+                 const actionsRow = sr.querySelector('[data-actions]');
+                 const hiddenInitially = getComputedStyle(actionsRow).display === 'none';
+
+                 W.showResults({ filled: 2, low: 1, todo: 18 });
+                 W.showTodo(Array.from({ length: 18 }, (_, i) => `Required question number ${i + 1} with a long label`));
+                 const hugeErr = 'VeryLongUnbrokenErrorToken'.repeat(60) + '<br>' + 'Line of error detail.<br>'.repeat(40);
+                 W.message(hugeErr, 'err');
+
+                 const pr = panel.getBoundingClientRect();
+                 const tr = toggle.getBoundingClientRect();
+                 toggle.click();
+                 const collapsed = panel.classList.contains('collapsed');
+                 const cr = panel.getBoundingClientRect();
+                 return {
+                   hiddenInitially,
+                   panelTop: pr.top,
+                   panelBottom: pr.bottom,
+                   panelHeight: pr.height,
+                   toggleTop: tr.top,
+                   toggleBottom: tr.bottom,
+                   vh: window.innerHeight,
+                   collapsed,
+                   collapsedHeight: cr.height,
+                 };
+               }"""
+        )
+        check("hidden row stays display:none initially", out["hiddenInitially"], True)
+        check("panel top stays inside viewport", out["panelTop"] >= 0, True)
+        check("panel height capped to viewport", out["panelHeight"] <= out["vh"], True)
+        check("minimize button is on-screen", out["toggleTop"] >= 0 and out["toggleBottom"] <= out["vh"], True)
+        check("minimize button collapses panel", out["collapsed"], True)
+        check("collapsed panel shrinks to header", out["collapsedHeight"] <= 60, True)
+        await browser.close()
+
+
+# Real Workday Skills searchBox: typing updates React state, Enter submits the
+# server search (Tab does nothing), chips live in a sibling selectedItemList,
+# empty container shows "0 items selected", rows are menuItem+checkbox+promptOption,
+# and previous rows stay visible while the next query is in flight.
+WORKDAY_SKILLS_ENTER_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div data-automation-id="formField-skills">
+    <label id="sk-l">Skills</label>
+    <ul data-automation-id="selectedItemList">
+      <li><div data-automation-id="selectedItem">Python</div></li>
+    </ul>
+    <div id="sk-widget" data-automation-id="multiSelectContainer" role="combobox" aria-labelledby="sk-l">
+      <span class="sr">0 items selected</span>
+      <input id="sk-in" data-automation-id="searchBox" placeholder="Search">
+    </div>
+  </div>
+  <script>
+    var TAXONOMY = {
+      python: ['Python', 'Python 3'],
+      java: ['Java', 'JavaScript', 'Java EE'],
+      sql: ['SQL', 'SQL Server'],
+      docker: ['Docker', 'Docker Compose'],
+    };
+    var list = document.querySelector('[data-automation-id="selectedItemList"]');
+    var inp = document.getElementById('sk-in');
+    var popup = null;
+
+    function toggleChip(text) {
+      var existing = [...list.querySelectorAll('li')].find(li => li.textContent.trim() === text);
+      if (existing) { existing.remove(); return; }
+      var li = document.createElement('li');
+      var inner = document.createElement('div');
+      inner.setAttribute('data-automation-id', 'selectedItem');
+      inner.textContent = text;
+      li.appendChild(inner);
+      list.appendChild(li);
+    }
+
+    function openPopup(rows) {
+      if (!popup) {
+        popup = document.createElement('div');
+        popup.setAttribute('data-automation-widget', 'wd-popup');
+        popup.setAttribute('data-associated-widget', 'sk-widget');
+        document.body.appendChild(popup);
+      }
+      popup.innerHTML = '';
+      rows.forEach(function (text) {
+        var mi = document.createElement('div');
+        mi.setAttribute('data-automation-id', 'menuItem');
+        mi.setAttribute('role', 'option');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        var opt = document.createElement('div');
+        opt.setAttribute('data-automation-id', 'promptOption');
+        opt.textContent = text;
+        // Only clicking the checkbox or menuItem toggles the skill, not Tab.
+        cb.addEventListener('click', function (e) { e.stopPropagation(); toggleChip(text); });
+        mi.addEventListener('click', function () { cb.checked = !cb.checked; toggleChip(text); });
+        mi.append(cb, opt);
+        popup.appendChild(mi);
+      });
+    }
+
+    var searchVal = '';
+    inp.addEventListener('input', function () { searchVal = inp.value; });
+    inp['__reactProps$Quill'] = {
+      onKeyDown: function (e) {
+        // Tab does nothing on this Workday Skills searchBox — only Enter searches.
+        if (!e || e.key !== 'Enter') return;
+        var q = (searchVal || (e.target && e.target.value) || '').trim().toLowerCase();
+        setTimeout(function () { openPopup(TAXONOMY[q] || ['No items found']); }, 250);
+      }
+    };
+  </script>
+</body>
+"""
+
+# Generic Enter-to-search picker with NO React props: typing opens no menu;
+# pressing Enter fetches options asynchronously into [role="option"].
+ENTER_TO_SEARCH_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div class="field">
+    <label for="sk2">Skills</label>
+    <div class="chips" id="chips2"></div>
+    <input id="sk2" role="combobox" placeholder="Search">
+  </div>
+  <div id="menu2"></div>
+  <script>
+    var MAP = { java: ['Java', 'JavaScript'], python: ['Python'], sql: ['SQL'] };
+    var inp = document.getElementById('sk2');
+    var menu = document.getElementById('menu2');
+    inp.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      var q = inp.value.trim().toLowerCase();
+      setTimeout(function () {
+        menu.innerHTML = '';
+        (MAP[q] || []).forEach(function (text) {
+          var row = document.createElement('div');
+          row.setAttribute('role', 'option');
+          row.textContent = text;
+          row.addEventListener('click', function () {
+            var c = document.createElement('span');
+            c.className = 'chip';
+            c.textContent = text;
+            document.getElementById('chips2').appendChild(c);
+            inp.value = '';
+            menu.innerHTML = '';
+          });
+          menu.appendChild(row);
+        });
+      }, 200);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_workday_skills_variants() -> None:
+    """Skills filling: Enter-to-search Workday searchBox, pre-selected skill preservation, generic Enter-to-search."""
+    from playwright.async_api import async_playwright
+
+    print("\nSkills pickers — Workday Enter-to-search, empty placeholder, generic Enter-to-search")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+
+        # 1. Empty multiSelectContainer showing "0 items selected" must scrape value == "".
+        await page.set_content("""<!doctype html><body>
+          <div data-automation-id="formField-skills">
+            <label id="l">Skills</label>
+            <div data-automation-id="multiSelectContainer" aria-labelledby="l">
+              <ul data-automation-id="selectedItemList"></ul>
+              <span>0 items selected</span><input data-automation-id="searchBox">
+            </div>
+          </div></body>""")
+        await page.add_script_tag(path=str(EXT / "src" / "scrape.js"))
+        scraped_empty = await page.evaluate("() => window.__TA.scrape().fields[0].value")
+        check("'0 items selected' scrapes as empty", scraped_empty, "")
+
+        # 2. Workday Enter-to-search Skills picker with pre-selected Python.
+        await page.set_content(WORKDAY_SKILLS_ENTER_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+        out = await page.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const f = S.fields.find(x => (x.label || '').toLowerCase().includes('skill'));
+                 const res = await window.__TA.applyFills(
+                   [{ idx: f.idx, action: 'multiselect', value: 'Python',
+                      values: ['Python', 'Java', 'SQL', 'Docker'], label: 'Skills' }],
+                   S.elements, null);
+                 return {
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("Python preserved and all 3 new skills added", out["chips"], ["Python", "Java", "SQL", "Docker"])
+        check("Workday Enter-to-search applied", out["applied"], 1)
+        check("Workday Enter-to-search no failure", out["failed"], 0)
+
+        # 3. Generic Enter-to-search picker without React props.
+        await page.set_content(ENTER_TO_SEARCH_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+        gen = await page.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const f = S.fields.find(x => (x.label || '').toLowerCase().includes('skill'));
+                 const res = await window.__TA.applyFills(
+                   [{ idx: f.idx, action: 'multiselect', value: 'Java',
+                      values: ['Java', 'Python', 'SQL'], label: 'Skills' }],
+                   S.elements, null);
+                 return {
+                   chips: [...document.querySelectorAll('#chips2 .chip')].map(n => n.textContent.trim()),
+                   applied: res.applied.length,
+                 };
+               }"""
+        )
+        check("generic Enter-to-search adds all skills", gen["chips"], ["Java", "Python", "SQL"])
+        check("generic Enter-to-search applied", gen["applied"], 1)
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+# Live-shaped 2026 Workday My Experience dates:
+#   * non-consecutive block ids (`workExperience-16`, `workExperience-17`, `education-9`)
+#   * deeply nested (>6 levels) formField wrappers
+#   * `dateSection*-display` overlaid over opacity:0 inputs
+#   * placeholder "MM" / "YYYY" in .value
+#   * Month=01 clamping spinbutton (0+ArrowUp stays 0; 2+ArrowDown commits 01)
+#   * Month=06 auto-focus-advancing spinbutton (input before ArrowUp corrupts focus;
+#     DOM value without input + ArrowUp commits cleanly)
+#   * Education Year spinbuttons that ONLY respond to MAIN-world React onKeyDown
+#   * A broken date part whose -display stays "MM" (must report failed)
+WORKDAY_DATES_HARDENING_HTML = r"""
+<!doctype html><meta charset="utf-8"><body>
+  <div data-automation-id="workExperienceSection">
+    <div data-automation-id="workExperience-16">
+      <div data-automation-id="formField-jobTitle">
+        <label for="jt1">Job Title</label><input id="jt1" data-automation-id="jobTitle">
+      </div>
+      <div data-automation-id="formField-startDate">
+        <label>From</label>
+        <div><div><div><div><div><div>
+          <div data-automation-id="dateInputWrapper">
+            <div class="seg">
+              <div data-automation-id="dateSectionMonth-display">MM</div>
+              <input id="workExperience-16--startDate-dateSectionMonth-input"
+                     data-automation-id="dateSectionMonth-input"
+                     role="spinbutton" aria-label="Month" aria-valuenow="0"
+                     value="MM" style="opacity:0;width:24px;height:20px">
+            </div>
+            <div class="seg">
+              <div data-automation-id="dateSectionYear-display">YYYY</div>
+              <input id="workExperience-16--startDate-dateSectionYear-input"
+                     data-automation-id="dateSectionYear-input"
+                     role="spinbutton" aria-label="Year" aria-valuenow="0"
+                     value="YYYY" style="opacity:0;width:44px;height:20px">
+            </div>
+          </div>
+        </div></div></div></div></div></div>
+      </div>
+      <div data-automation-id="formField-endDate">
+        <label>To</label>
+        <div data-automation-id="dateInputWrapper">
+          <div class="seg">
+            <div data-automation-id="dateSectionMonth-display">MM</div>
+            <input id="workExperience-16--endDate-dateSectionMonth-input"
+                   data-automation-id="dateSectionMonth-input"
+                   role="spinbutton" aria-label="Month" value="">
+          </div>
+          <div class="seg">
+            <div data-automation-id="dateSectionYear-display">YYYY</div>
+            <input id="workExperience-16--endDate-dateSectionYear-input"
+                   data-automation-id="dateSectionYear-input"
+                   role="spinbutton" aria-label="Year" value="">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div data-automation-id="workExperience-17">
+      <div data-automation-id="formField-jobTitle">
+        <label for="jt2">Job Title</label><input id="jt2" data-automation-id="jobTitle">
+      </div>
+      <div data-automation-id="formField-startDate">
+        <label>From</label>
+        <div data-automation-id="dateInputWrapper">
+          <div class="seg">
+            <div data-automation-id="dateSectionMonth-display">MM</div>
+            <input id="workExperience-17--startDate-dateSectionMonth-input"
+                   data-automation-id="dateSectionMonth-input"
+                   role="spinbutton" aria-label="Month" value="">
+          </div>
+          <div class="seg">
+            <div data-automation-id="dateSectionYear-display">YYYY</div>
+            <input id="workExperience-17--startDate-dateSectionYear-input"
+                   data-automation-id="dateSectionYear-input"
+                   role="spinbutton" aria-label="Year" value="">
+          </div>
+        </div>
+      </div>
+      <div data-automation-id="formField-endDate">
+        <label>To</label>
+        <div data-automation-id="dateInputWrapper">
+          <div class="seg">
+            <div data-automation-id="dateSectionMonth-display">MM</div>
+            <input id="workExperience-17--endDate-dateSectionMonth-input"
+                   data-automation-id="dateSectionMonth-input"
+                   role="spinbutton" aria-label="Month" value="">
+          </div>
+          <div class="seg">
+            <div data-automation-id="dateSectionYear-display">YYYY</div>
+            <input id="workExperience-17--endDate-dateSectionYear-input"
+                   data-automation-id="dateSectionYear-input"
+                   role="spinbutton" aria-label="Year" value="">
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div data-automation-id="educationSection">
+    <div data-automation-id="education-9">
+      <div data-automation-id="formField-school">
+        <label for="edu-sch">School</label><input id="edu-sch">
+      </div>
+      <div data-automation-id="formField-firstYearAttended">
+        <label>From</label>
+        <div data-automation-id="dateInputWrapper">
+          <div class="seg">
+            <div data-automation-id="dateSectionYear-display">YYYY</div>
+            <input id="edu-start-year" data-automation-id="dateSectionYear-input"
+                   role="spinbutton" aria-label="Year" value="">
+          </div>
+        </div>
+      </div>
+      <div data-automation-id="formField-lastYearAttended">
+        <label>To (Actual or Expected)</label>
+        <div data-automation-id="dateInputWrapper">
+          <div class="seg">
+            <div data-automation-id="dateSectionYear-display">YYYY</div>
+            <input id="edu-end-year" data-automation-id="dateSectionYear-input"
+                   role="spinbutton" aria-label="Year" value="">
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div data-automation-id="formField-brokenDate">
+    <label>Broken Date</label>
+    <div data-automation-id="dateInputWrapper">
+      <div class="seg">
+        <div data-automation-id="dateSectionMonth-display">MM</div>
+        <input id="broken-month" data-automation-id="dateSectionMonth-input"
+               role="spinbutton" aria-label="Month" value="">
+      </div>
+    </div>
+  </div>
+
+  <div data-automation-id="formField-digitDate">
+    <label>Digit Date</label>
+    <div data-automation-id="dateInputWrapper">
+      <input id="digit-year" data-automation-id="dateSectionYear-input"
+             role="spinbutton" aria-label="Year" value="">
+    </div>
+  </div>
+
+  <script>
+    function setSeg(el, num, pad) {
+      var s = String(num).padStart(pad, '0');
+      el.value = s;
+      el.setAttribute('aria-valuenow', String(num));
+      var disp = el.parentElement.querySelector('[data-automation-id$="-display"]');
+      if (disp) disp.textContent = s;
+    }
+
+    // Experience 1 (workExperience-16) Month: clamps 0+ArrowUp (does not land on 1),
+    // requires ArrowDown from 2 (keyCode 40) to land on 01.
+    var m1 = document.getElementById('workExperience-16--startDate-dateSectionMonth-input');
+    m1.addEventListener('keydown', function (e) {
+      var cur = parseInt(m1.value, 10);
+      if (e.key === 'ArrowUp' && e.keyCode === 38) {
+        if (cur >= 1 && cur < 12) setSeg(m1, cur + 1, 2);
+      } else if (e.key === 'ArrowDown' && e.keyCode === 40) {
+        if (cur > 1 && cur <= 12) setSeg(m1, cur - 1, 2);
+      }
+    });
+
+    // Standard spinbuttons requiring keyCode 38/40 and NO prior `input` auto-tab bug:
+    // if an `input` event fires with a 2+ digit number, simulate Workday shifting focus away!
+    [
+      ['workExperience-16--startDate-dateSectionYear-input', 4],
+      ['workExperience-17--startDate-dateSectionMonth-input', 2],
+      ['workExperience-17--startDate-dateSectionYear-input', 4],
+      ['workExperience-17--endDate-dateSectionMonth-input', 2],
+      ['workExperience-17--endDate-dateSectionYear-input', 4],
+    ].forEach(function (pair) {
+      var el = document.getElementById(pair[0]);
+      var pad = pair[1];
+      var shifted = false;
+      el.addEventListener('input', function () {
+        if (el.value.length >= 2) { shifted = true; el.blur(); }
+      });
+      el.addEventListener('keydown', function (e) {
+        if (shifted) return;
+        if (e.key === 'ArrowUp' && e.keyCode === 38 && e.cancelable) {
+          var next = parseInt(el.value || '0', 10) + 1;
+          setSeg(el, next, pad);
+        }
+      });
+    });
+
+    // Education years: ONLY accept MAIN-world React onKeyDown (`date-spin`),
+    // reverting any direct DOM input.
+    ['edu-start-year', 'edu-end-year'].forEach(function (id) {
+      var el = document.getElementById(id);
+      var state = '';
+      el.addEventListener('input', function () {
+        setTimeout(function () { el.value = state; }, 30);
+      });
+      el['__reactProps$Quill'] = {
+        onKeyDown: function (e) {
+          if (!e || !e.nativeEvent || e.nativeEvent.key !== 'Up') return;
+          var cur = parseInt((e.currentTarget && e.currentTarget.value) || '0', 10);
+          if (cur > 1900) {
+            state = String(cur + 1);
+            setSeg(el, cur + 1, 4);
+          }
+        }
+      };
+    });
+
+    // Digit-only date input: ignores ArrowUp/Down and multi-char pastes,
+    // only commits single-digit InputEvent('input', { data: ch }).
+    (function () {
+      var el = document.getElementById('digit-year');
+      var buf = '';
+      el.addEventListener('input', function (e) {
+        if (e && e.data && e.data.length === 1 && /\d/.test(e.data)) {
+          buf = (buf + e.data).slice(0, 4);
+          el.value = buf;
+        } else {
+          setTimeout(function () { el.value = buf; }, 20);
+        }
+      });
+    })();
+  </script>
+</body>
+"""
+
+
+async def run_workday_dates_hardening() -> None:
+    """Workday date filler across all real-world tenant variants and verification traps."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+    from backend.api.main import app
+    from backend.applier.sections import _split_month_year, section_value
+    from backend.applier.profile import load_profile
+
+    print("\nWorkday dates hardening — non-consecutive ids, overlays, clamping, React spin, display audit")
+
+    # 1. sections.py date parsing formats
+    check("split 'Jan 2025'", _split_month_year("Jan 2025"), ("01", "2025"))
+    check("split '2024-05-15'", _split_month_year("2024-05-15"), ("05", "2024"))
+    check("split '12/31/2024'", _split_month_year("12/31/2024"), ("12", "2024"))
+    prof = load_profile()
+    check("education From Month with bare year stays empty",
+          section_value(prof, "education", 1, "From Month"), "")
+    check("education To (Actual or Expected) Year resolves",
+          section_value(prof, "education", 1, "To (Actual or Expected) Year"),
+          prof.education[0].end_year)
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(WORKDAY_DATES_HARDENING_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        scraped = await page.evaluate("() => window.__TA.scrape().fields")
+        # Non-consecutive workExperience-16/17 normalized to 1/2; opacity:0 and "MM" scraped as empty.
+        exp1_m = next(f for f in scraped if f["id"] == "workExperience-16--startDate-dateSectionMonth-input")
+        exp2_m = next(f for f in scraped if f["id"] == "workExperience-17--endDate-dateSectionMonth-input")
+        edu_end = next(f for f in scraped if f["id"] == "edu-end-year")
+        check("workExperience-16 normalized to experience #1", (exp1_m["section_kind"], exp1_m["section_index"]), ("experience", 1))
+        check("deeply nested Month qualified as From Month", exp1_m["label"], "From Month")
+        check("'MM' value scraped as empty", exp1_m["value"], "")
+        check("workExperience-17 normalized to experience #2", (exp2_m["section_kind"], exp2_m["section_index"]), ("experience", 2))
+        check("education-9 normalized to education #1", (edu_end["section_kind"], edu_end["section_index"]), ("education", 1))
+
+        resp = client.post("/api/autofill/resolve", json={
+            "url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend_R-1/apply",
+            "page_title": "My Experience",
+            "fields": scraped,
+        })
+        check("resolve 200", resp.status_code, 200)
+        fills = resp.json()["fills"]
+
+        res = await page.evaluate(
+            """async (fills) => {
+                 const S = window.__TA.scrape();
+                 const r = await window.__TA.applyFills(fills, S.elements, null);
+                 const brokenIdx = [...S.elements].find(([, e]) => e.id === 'broken-month')[0];
+                 const digitIdx = [...S.elements].find(([, e]) => e.id === 'digit-year')[0];
+                 const rBroken = await window.__TA.applyFills(
+                   [{ idx: brokenIdx, action: 'text', value: '05', label: 'Broken Month' }], S.elements, null
+                 );
+                 const rDigit = await window.__TA.applyFills(
+                   [{ idx: digitIdx, action: 'text', value: '2025', label: 'Digit Year' }], S.elements, null
+                 );
+                 const seg = (id) => {
+                   const el = document.getElementById(id);
+                   const d = el.parentElement.querySelector('[data-automation-id$="-display"]');
+                   return { v: el.value, d: d ? d.textContent : '' };
+                 };
+                 return {
+                   e1m: seg('workExperience-16--startDate-dateSectionMonth-input'),
+                   e1y: seg('workExperience-16--startDate-dateSectionYear-input'),
+                   e1em: seg('workExperience-16--endDate-dateSectionMonth-input'),
+                   e2sm: seg('workExperience-17--startDate-dateSectionMonth-input'),
+                   e2sy: seg('workExperience-17--startDate-dateSectionYear-input'),
+                   e2em: seg('workExperience-17--endDate-dateSectionMonth-input'),
+                   e2ey: seg('workExperience-17--endDate-dateSectionYear-input'),
+                   eduS: seg('edu-start-year'),
+                   eduE: seg('edu-end-year'),
+                   failed: r.failed.map(f => f.label),
+                   brokenFailed: rBroken.failed.length,
+                   digitVal: document.getElementById('digit-year').value,
+                   digitApplied: rDigit.applied.length,
+                 };
+               }""",
+            fills,
+        )
+        e1_m, e1_y = _split_month_year(prof.experience[0].start_date)
+        e2_sm, e2_sy = _split_month_year(prof.experience[1].start_date)
+        e2_em, e2_ey = _split_month_year(prof.experience[1].end_date)
+        check("exp1 start Month (ArrowDown clamp fallback) committed", res["e1m"], {"v": e1_m, "d": e1_m})
+        check("exp1 start Year committed", res["e1y"], {"v": e1_y, "d": e1_y})
+        check("exp1 current job end Month stays empty", res["e1em"]["v"], "")
+        check("exp2 start Month committed", res["e2sm"], {"v": e2_sm, "d": e2_sm})
+        check("exp2 start Year committed", res["e2sy"], {"v": e2_sy, "d": e2_sy})
+        check("exp2 end Month committed without auto-tab corruption", res["e2em"], {"v": e2_em, "d": e2_em})
+        check("exp2 end Year committed", res["e2ey"], {"v": e2_ey, "d": e2_ey})
+        check("edu start Year committed via MAIN-world React date-spin", res["eduS"], {"v": prof.education[0].start_year, "d": prof.education[0].start_year})
+        check("edu end Year committed via MAIN-world React date-spin", res["eduE"], {"v": prof.education[0].end_year, "d": prof.education[0].end_year})
+        check("no resolved date failed", res["failed"], [])
+        check("broken -display='MM' date reported failed", res["brokenFailed"], 1)
+        check("digit-by-digit masked date committed", res["digitVal"], "2025")
+        check("digit-by-digit masked date applied", res["digitApplied"], 1)
+
+        # Heading-based repeating sections (no workExperience-N / education-N container ids)
+        await page.set_content("""<!doctype html><body>
+          <fieldset><h4>Work Experience 1</h4>
+            <div data-automation-id="formField-startDate"><label>From</label>
+              <input data-automation-id="dateSectionMonth-input" aria-label="Month">
+              <input data-automation-id="dateSectionYear-input" aria-label="Year">
+            </div>
+          </fieldset>
+          <fieldset><h4>Education 1</h4>
+            <div data-automation-id="formField-firstYearAttended"><label>From</label>
+              <input data-automation-id="dateSectionYear-input" aria-label="Year">
+            </div>
+          </fieldset></body>""")
+        await page.add_script_tag(path=str(EXT / "src" / "scrape.js"))
+        sec_tags = await page.evaluate(
+            "() => window.__TA.scrape().fields.map(f => [f.label, f.section_kind, f.section_index])"
+        )
+        check("heading-based Work Experience & Education dates tagged right", sec_tags, [
+            ["From Month", "experience", 1],
+            ["From Year", "experience", 1],
+            ["From Year", "education", 1],
+        ])
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+# Live-shaped 2026 Workday Skills picker:
+#   * outer multiselectInputContainer (holds id used by data-associated-widget!)
+#   * inner multiSelectContainer + <input role="combobox" data-automation-id="searchBox">
+#   * pre-populated "Python" chip (from Autofill with Resume)
+#   * decoy wd-popup from another widget already open showing exact "Java"
+#   * real React fiber delegation (Enter must fire ONCE, never double-fire)
+#   * slow 1450ms server round-trip with stale previous rows
+#   * taxonomy labels like "Java (Programming Language)" and data-automation-label
+#   * checkbox ticks immediately, chip renders 650ms later (must NOT double-click/untick)
+WORKDAY_SKILLS_HARDENING_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div data-automation-id="formField-skillsPrompt">
+    <label id="sk-lbl">Type to Add Skills</label>
+    <ul data-automation-id="selectedItemList">
+      <li><div data-automation-id="selectedItem">Python</div></li>
+    </ul>
+    <div id="skills-outer-id" data-automation-id="multiselectInputContainer">
+      <div data-automation-id="multiSelectContainer" aria-labelledby="sk-lbl">
+        <input id="sk-box" role="combobox" data-automation-id="searchBox" placeholder="Search">
+      </div>
+    </div>
+  </div>
+  <script>
+    var TAX = {
+      java: [
+        { label: 'Java (Programming Language)', text: 'Java (Programming Language)' },
+        { label: 'JavaScript', text: 'JavaScript' }
+      ],
+      sql: [
+        { label: 'SQL (Structured Query Language)', text: 'SQL (Structured Query Language)' }
+      ],
+      docker: [
+        { label: 'Docker', text: 'Docker (12 matches)' }
+      ]
+    };
+    window.__enterCount = 0;
+    window.__decoyClicked = false;
+    var list = document.querySelector('[data-automation-id="selectedItemList"]');
+    var inp = document.getElementById('sk-box');
+    var popup = null;
+
+    // Pre-existing decoy popup with exact "Java" row from another widget.
+    var decoy = document.createElement('div');
+    decoy.setAttribute('data-automation-widget', 'wd-popup');
+    decoy.setAttribute('data-associated-widget', 'unrelatedWidget99');
+    var drow = document.createElement('div');
+    drow.setAttribute('data-automation-id', 'promptOption');
+    drow.textContent = 'Java';
+    drow.addEventListener('click', function () { window.__decoyClicked = true; });
+    decoy.appendChild(drow);
+    document.body.appendChild(decoy);
+
+    function toggleChipDelayed(label, checked) {
+      setTimeout(function () {
+        var existing = [...list.querySelectorAll('li')].find(li => li.textContent.trim() === label);
+        if (!checked) { if (existing) existing.remove(); return; }
+        if (existing) return;
+        var li = document.createElement('li');
+        var d = document.createElement('div');
+        d.setAttribute('data-automation-id', 'selectedItem');
+        d.textContent = label;
+        li.appendChild(d);
+        list.appendChild(li);
+      }, 650);
+    }
+
+    function renderOwnPopup(rows) {
+      if (!popup) {
+        popup = document.createElement('div');
+        popup.setAttribute('data-automation-widget', 'wd-popup');
+        // Owned via OUTER multiselectInputContainer id!
+        popup.setAttribute('data-associated-widget', 'skills-outer-id');
+        document.body.appendChild(popup);
+      }
+      popup.innerHTML = '';
+      rows.forEach(function (item) {
+        var mi = document.createElement('div');
+        mi.setAttribute('data-automation-id', 'menuItem');
+        mi.setAttribute('role', 'option');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        var opt = document.createElement('div');
+        opt.setAttribute('data-automation-id', 'promptOption');
+        opt.setAttribute('data-automation-label', item.label);
+        opt.textContent = item.text;
+        function flip() {
+          cb.checked = !cb.checked;
+          mi.setAttribute('aria-selected', cb.checked ? 'true' : 'false');
+          toggleChipDelayed(item.label, cb.checked);
+        }
+        cb.addEventListener('click', function (e) {
+          e.stopPropagation();
+          mi.setAttribute('aria-selected', cb.checked ? 'true' : 'false');
+          toggleChipDelayed(item.label, cb.checked);
+        });
+        opt.addEventListener('click', function () { flip(); });
+        mi.append(cb, opt);
+        popup.appendChild(mi);
+      });
+    }
+
+    // Simulate real React 18 fiber + delegated keydown listener on document.
+    inp['__reactFiber$Quill'] = { tag: 5 };
+    inp['__reactProps$Quill'] = {
+      onKeyDown: function (e) {
+        if (!e || e.key !== 'Enter') return;
+        window.__enterCount += 1;
+        var q = (inp.value || '').trim().toLowerCase();
+        var delay = q === 'sql' ? 1450 : 250; // SQL exceeds 1200ms STALE_GRACE_MS!
+        setTimeout(function () {
+          renderOwnPopup(TAX[q] || [{ label: 'No Items.', text: 'No Items.' }]);
+        }, delay);
+      }
+    };
+    document.addEventListener('keydown', function (e) {
+      if (e.target === inp) inp['__reactProps$Quill'].onKeyDown(e);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_workday_skills_hardening() -> None:
+    """Workday Skills: dedup scrape, pre-filled merge, outer-id popup, single Enter, slow rows, no untick."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+    from backend.api.main import app
+
+    print("\nWorkday skills hardening — dedup, pre-filled merge, outer-id popup, single Enter, slow rows")
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(WORKDAY_SKILLS_HARDENING_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        scraped = await page.evaluate("() => window.__TA.scrape().fields")
+        # Must NOT double-scrape multiselectInputContainer + multiSelectContainer + inner input[role="combobox"]!
+        check("nested Workday skills scrapes as exactly 1 field", len(scraped), 1)
+        check("scraped existing chip value", scraped[0]["value"], "Python")
+
+        # Backend must NOT skip Skills as 'already filled' just because Python is pre-populated.
+        resp = client.post("/api/autofill/resolve", json={
+            "url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend_R-1/apply",
+            "page_title": "My Experience",
+            "fields": scraped,
+        })
+        check("resolve 200", resp.status_code, 200)
+        fill = resp.json()["fills"][0]
+        check("pre-filled skills still emits multiselect", fill["action"], "multiselect")
+        check("Python excluded from remaining list", "Python" not in fill["values"], True)
+        check("Java included in remaining list", "Java" in fill["values"], True)
+
+        out = await page.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Java',
+                      values: ['Python', 'Java', 'SQL', 'Docker'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   enterCount: window.__enterCount,
+                   decoyClicked: window.__decoyClicked,
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("all 4 skills committed (Python kept, Java/SQL/Docker added without unticking)",
+              out["chips"],
+              ["Python", "Java (Programming Language)", "SQL (Structured Query Language)", "Docker"])
+        check("Enter fired exactly once per added skill (3, never double-fired)", out["enterCount"], 3)
+        check("pre-existing decoy popup never clicked", out["decoyClicked"], False)
+        check("skills applied", out["applied"], 1)
+        check("skills no failure", out["failed"], 0)
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+# Workday My Experience page wrapped in a single #root div where Work
+# Experience, Education, Languages, and Websites ALL start collapsed behind
+# `button[data-automation-id="add-button"]` with section aria-labels.
+WORKDAY_MY_EXPERIENCE_COLLAPSED_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div id="root">
+    <div class="sec">
+      <h3>Work Experience</h3>
+      <div id="exp-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Work Experience">Add</button>
+    </div>
+    <div class="sec">
+      <h3>Education</h3>
+      <div id="edu-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Education">Add</button>
+    </div>
+    <div class="sec">
+      <h3>Languages</h3>
+      <div id="lang-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Languages">Add</button>
+    </div>
+    <div class="sec">
+      <h3>Websites</h3>
+      <div id="web-list"></div>
+      <button type="button" data-automation-id="add-button" aria-label="Add Websites">Add</button>
+    </div>
+  </div>
+  <div id="menu"></div>
+  <script>
+    var expN = 0, eduN = 0, langN = 0, webN = 0;
+    function wireDropdown(btn, opts) {
+      btn.addEventListener('click', function () {
+        var menu = document.getElementById('menu');
+        menu.innerHTML = '';
+        opts.forEach(function (t) {
+          var o = document.createElement('div');
+          o.setAttribute('role', 'option');
+          o.textContent = t;
+          o.addEventListener('click', function () {
+            btn.textContent = t;
+            menu.innerHTML = '';
+          });
+          menu.appendChild(o);
+        });
+      });
+    }
+    document.querySelector('[aria-label="Add Work Experience"]').addEventListener('click', function () {
+      expN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'workExperience-' + expN);
+      d.innerHTML =
+        '<div data-automation-id="formField-jobTitle"><label>Job Title</label><input class="jt"></div>' +
+        '<div data-automation-id="formField-company"><label>Company</label><input class="co"></div>';
+      document.getElementById('exp-list').appendChild(d);
+    });
+    document.querySelector('[aria-label="Add Education"]').addEventListener('click', function () {
+      eduN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'education-' + eduN);
+      d.innerHTML =
+        '<div data-automation-id="formField-school"><label>School or University</label><input class="sch"></div>' +
+        '<div data-automation-id="formField-degree"><label>Degree</label>' +
+          '<button type="button" aria-haspopup="listbox" class="deg">Select One</button></div>';
+      document.getElementById('edu-list').appendChild(d);
+      wireDropdown(d.querySelector('.deg'), ["High School", "Associate's Degree", "Bachelor's Degree", "Master's Degree"]);
+    });
+    document.querySelector('[aria-label="Add Languages"]').addEventListener('click', function () {
+      langN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'language-' + langN);
+      d.innerHTML =
+        '<div data-automation-id="formField-language"><label>Language</label>' +
+          '<button type="button" aria-haspopup="listbox" class="lang">Select One</button></div>' +
+        '<div data-automation-id="formField-fluent">' +
+          '<input type="checkbox" class="fl" id="fl-' + langN + '"><label for="fl-' + langN + '">I am fluent in this language</label></div>' +
+        '<div data-automation-id="formField-reading"><label>Reading</label>' +
+          '<button type="button" aria-haspopup="listbox" class="rd">Select One</button></div>' +
+        '<div data-automation-id="formField-speaking"><label>Speaking</label>' +
+          '<button type="button" aria-haspopup="listbox" class="sp">Select One</button></div>';
+      document.getElementById('lang-list').appendChild(d);
+      wireDropdown(d.querySelector('.lang'), ['English', 'Hindi', 'German']);
+      wireDropdown(d.querySelector('.rd'), ['Basic', 'Intermediate', 'Full Professional']);
+      wireDropdown(d.querySelector('.sp'), ['Basic', 'Intermediate', 'Full Professional']);
+    });
+    document.querySelector('[aria-label="Add Websites"]').addEventListener('click', function () {
+      webN += 1;
+      var d = document.createElement('div');
+      d.setAttribute('data-automation-id', 'websitePanelSet-' + webN);
+      d.innerHTML = '<div data-automation-id="formField-url"><label>URL</label><input class="url"></div>';
+      document.getElementById('web-list').appendChild(d);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_workday_my_experience_sections() -> None:
+    """Collapsed Work Experience, Education, Languages, Websites expand cleanly and fill via fallbacks."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+    from backend.api.main import app
+    from backend.applier.profile import load_profile
+    from backend.applier.sections import skill_list
+
+    print("\nWorkday My Experience — collapsed sections (Work, Education, Languages, Websites) + skills count")
+    prof = load_profile()
+    skills = skill_list(prof)
+    check("skill_list provides >10 skills from resume", len(skills) > 10, True)
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(WORKDAY_MY_EXPERIENCE_COLLAPSED_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        before = await page.evaluate(
+            "() => ({ fields: window.__TA.scrape().fields.length, hasAdd: window.__TA.hasExpandableSections() })"
+        )
+        check("page starts with 0 scraped inputs", before["fields"], 0)
+        check("hasExpandableSections detects collapsed Add buttons", before["hasAdd"], True)
+
+        first = client.post("/api/autofill/resolve", json={
+            "url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend_R-1/apply",
+            "page_title": "My Experience",
+            "fields": [],
+        }).json()
+        added = await page.evaluate("async (n) => window.__TA.expandSections(n)", first["sections_needed"])
+        check("expanded Work + Education + Language + Websites blocks", added >= 5, True)
+
+        scraped = await page.evaluate("() => window.__TA.scrape().fields")
+        second = client.post("/api/autofill/resolve", json={
+            "url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend_R-1/apply",
+            "page_title": "My Experience",
+            "fields": scraped,
+        }).json()
+
+        dom = await page.evaluate(
+            """async (fills) => {
+                 const S = window.__TA.scrape();
+                 const r = await window.__TA.applyFills(fills, S.elements, null);
+                 return {
+                   companies: [...document.querySelectorAll('.co')].map(i => i.value),
+                   school: document.querySelector('.sch')?.value || '',
+                   degree: document.querySelector('.deg')?.textContent || '',
+                   language: document.querySelector('.lang')?.textContent || '',
+                   fluent: !!document.querySelector('.fl')?.checked,
+                   reading: document.querySelector('.rd')?.textContent || '',
+                   speaking: document.querySelector('.sp')?.textContent || '',
+                   urls: [...document.querySelectorAll('.url')].map(i => i.value),
+                   failed: r.failed.map(f => f.label),
+                 };
+               }""",
+            second["fills"],
+        )
+        check("both employers filled", dom["companies"], ["Paytm", "Denr Financial Services"])
+        check("school filled", "Jalandhar" in dom["school"], True)
+        check("degree matched Bachelor's Degree via fallback", dom["degree"], "Bachelor's Degree")
+        check("language filled", dom["language"], "English")
+        check("language fluent checkbox ticked", dom["fluent"], True)
+        check("reading proficiency matched Full Professional via fallback", dom["reading"], "Full Professional")
+        check("speaking proficiency matched Full Professional via fallback", dom["speaking"], "Full Professional")
+        check("websites include LinkedIn and GitHub", any("linkedin" in u for u in dom["urls"]) and any("github" in u for u in dom["urls"]), True)
+        check("nothing failed", dom["failed"], [])
+        check("no page errors", errors, [])
+        await browser.close()
+
+
 # The harness forms stand in for real postings the scanner found, which are
 # India-located. Their URLs are registered as such jobs in a throwaway
 # database, so "Will you require sponsorship?" resolves exactly as it would on
@@ -1951,6 +3160,7 @@ async def run_integration() -> None:
 HARNESS_JOBS = (
     ("https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Backend-Engineer_R-1/apply", "Bengaluru, Karnataka"),
     ("https://acme.wd5.myworkdayjobs.com/x/apply", "Bengaluru, Karnataka"),
+    ("https://jobs.lever.co/acme/1111-2222/apply", "Bengaluru, Karnataka"),
 )
 
 
@@ -1959,7 +3169,9 @@ def install_test_db() -> None:
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import StaticPool
 
+    from backend.api import autofill as autofill_api
     from backend.api.main import app
+    from backend.applier import profile as profile_mod
     from backend.db.models import Base, Job, get_db
 
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
@@ -1980,6 +3192,1449 @@ def install_test_db() -> None:
 
     app.dependency_overrides[get_db] = override
 
+    # If local gitignored profile/resume are absent (fresh clone), install an
+    # in-memory fixture so the suite runs without touching config/ or resumes/.
+    real = profile_mod.load_profile()
+    if real.missing_required() or not real.experience or real.resume_file() is None:
+        tmp_pdf = Path(tempfile.mkdtemp(prefix="quill-test-pdf-")) / "resume.pdf"
+        tmp_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+        def _fixture_profile() -> profile_mod.ApplicantProfile:
+            p = profile_mod.ApplicantProfile(
+                first_name="Ashutosh",
+                last_name="Jha",
+                full_name="Ashutosh Jha",
+                email="ashutosh@example.com",
+                phone="9939964663",
+                city="Noida",
+                state="Uttar Pradesh",
+                country="India",
+                postal_code="201301",
+                linkedin="https://linkedin.com/in/ashutosh",
+                github="https://github.com/ashutosh",
+                portfolio="https://ashutosh.is-a.dev",
+                current_title="Software Engineer",
+                current_company="Paytm",
+                years_experience="2",
+                salary_expectation="2100000",
+                skills="Java, Python, SQL, C++, C, TypeScript, Spring Boot, Kafka, AWS, Docker, Kubernetes, MySQL, PostgreSQL, Redis, MongoDB, Microservices, REST API, FastAPI",
+                education=[
+                    profile_mod.Education(
+                        school="National Institute of Technology, Jalandhar",
+                        degree="Bachelor's Degree",
+                        major="Computer Science",
+                        start_year="2021",
+                        end_year="2025",
+                    )
+                ],
+                languages=[
+                    profile_mod.Language(
+                        language="English",
+                        fluent=True,
+                        reading="Fluent",
+                        speaking="Fluent",
+                        writing="Fluent",
+                        overall="Fluent",
+                    )
+                ],
+                experience=[
+                    profile_mod.Experience(
+                        title="Software Engineer",
+                        company="Paytm",
+                        location="Noida",
+                        start_date="01/2025",
+                        end_date="Present",
+                        description="Built Indonesia IoT backend services",
+                    ),
+                    profile_mod.Experience(
+                        title="Software Developer Intern",
+                        company="Denr Financial Services",
+                        location="Bengaluru",
+                        start_date="01/2024",
+                        end_date="06/2024",
+                        description="Backend services",
+                    ),
+                ],
+                custom_answers={
+                    "gpa": "7.79",
+                    "expected ctc": "2100000",
+                    "current employer": "Paytm",
+                    "employment agreements": "No",
+                    "preferred work location": "Noida",
+                },
+            )
+            p.resume_file = lambda: tmp_pdf  # type: ignore[method-assign]
+            return p
+
+        profile_mod.load_profile = _fixture_profile
+        autofill_api.load_profile = _fixture_profile
+
+
+WORKDAY_MY_INFO_AND_CURRENT_WORK_HTML = """
+<!doctype html><html><body>
+<div data-automation-id="formField-preferredFirstName">
+  <label for="pref-first">Preferred First Name</label>
+  <input id="pref-first" type="text" data-automation-id="legalNameSection_preferredFirstName">
+</div>
+
+<div data-automation-id="formField-source">
+  <label id="src-lbl">How Did You Hear About Us?*</label>
+  <div data-automation-id="multiSelectContainer" id="src-ms" aria-labelledby="src-lbl" role="combobox">
+    <ul data-automation-id="selectedItemList" id="src-chips"></ul>
+    <input id="src-in" type="text" placeholder="Search" aria-labelledby="src-lbl">
+  </div>
+</div>
+
+<div class="field">
+  <label for="src-select">How Did You Hear About Us?</label>
+  <select id="src-select">
+    <option value="">Select One</option>
+    <option value="fair">Career Fair</option>
+    <option value="li">LinkedIn</option>
+  </select>
+</div>
+
+<fieldset>
+  <legend>Work Experience 1</legend>
+  <div data-automation-id="formField-jobTitle">
+    <label for="workExperience-1--jobTitle">Job Title</label>
+    <input id="workExperience-1--jobTitle" type="text" value="Software Engineer">
+  </div>
+  <div data-automation-id="formField-company">
+    <label for="workExperience-1--company">Company</label>
+    <input id="workExperience-1--company" type="text" value="Paytm">
+  </div>
+  <div data-automation-id="formField-currentlyWorkHere">
+    <label for="workExperience-1--currentlyWorkHere">I currently work here</label>
+    <div data-automation-id="checkboxPanel" id="cb1-panel" style="width:20px;height:20px;display:inline-block;">
+      <input id="workExperience-1--currentlyWorkHere" type="checkbox"
+             data-automation-id="currentlyWorkHere" aria-checked="false"
+             style="opacity:0;width:1px;height:1px;">
+    </div>
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>Work Experience 2</legend>
+  <div data-automation-id="formField-jobTitle">
+    <label for="workExperience-2--jobTitle">Job Title</label>
+    <input id="workExperience-2--jobTitle" type="text" value="Software Developer Intern">
+  </div>
+  <div data-automation-id="formField-company">
+    <label for="workExperience-2--company">Company</label>
+    <input id="workExperience-2--company" type="text" value="Denr Financial Services">
+  </div>
+  <div data-automation-id="formField-currentlyWorkHere">
+    <label for="workExperience-2--currentlyWorkHere">I currently work here</label>
+    <div data-automation-id="checkboxPanel" id="cb2-panel">
+      <input id="workExperience-2--currentlyWorkHere" type="checkbox"
+             data-automation-id="currentlyWorkHere" aria-checked="false">
+    </div>
+  </div>
+</fieldset>
+
+<script>
+// Cascading Workday "How Did You Hear About Us?*" prompt:
+// Level 1 categories -> clicking "Job Board" drills into Level 2 choices -> commits chip.
+(function() {
+  const ms = document.getElementById('src-ms');
+  const inp = document.getElementById('src-in');
+  const chips = document.getElementById('src-chips');
+  let popup = null;
+  function renderRows(items, onPick) {
+    if (!popup) {
+      popup = document.createElement('div');
+      popup.setAttribute('data-automation-widget', 'wd-popup');
+      popup.setAttribute('data-associated-widget', 'src-ms');
+      document.body.appendChild(popup);
+    }
+    popup.innerHTML = '';
+    for (const label of items) {
+      const row = document.createElement('div');
+      row.setAttribute('data-automation-id', 'promptOption');
+      row.setAttribute('data-automation-label', label);
+      row.textContent = label;
+      row.addEventListener('click', () => onPick(label));
+      popup.appendChild(row);
+    }
+  }
+  function openRoot() {
+    renderRows(['Job Board', 'Referral', 'Social Media'], (cat) => {
+      if (cat === 'Job Board') {
+        renderRows(['Indeed', 'LinkedIn', 'Glassdoor'], (sub) => {
+          const li = document.createElement('li');
+          li.setAttribute('data-automation-id', 'selectedItem_0');
+          li.textContent = sub;
+          chips.appendChild(li);
+          popup.remove();
+          popup = null;
+        });
+      }
+    });
+  }
+  ms.addEventListener('click', openRoot);
+  inp.addEventListener('click', (e) => { e.stopPropagation(); openRoot(); });
+
+  // Custom checkboxPanel handler (simulates Workday hiding native input with opacity:0).
+  const cb1 = document.getElementById('workExperience-1--currentlyWorkHere');
+  const cb1Panel = document.getElementById('cb1-panel');
+  const toggle1 = (e) => {
+    e.preventDefault();
+    setTimeout(() => {
+      const next = cb1.getAttribute('aria-checked') !== 'true';
+      cb1.setAttribute('aria-checked', String(next));
+      cb1.checked = next;
+    }, 30);
+  };
+  cb1Panel.addEventListener('click', toggle1);
+  document.querySelector('label[for="workExperience-1--currentlyWorkHere"]').addEventListener('click', toggle1);
+})();
+</script>
+</body></html>
+"""
+
+
+async def run_workday_my_info_and_current_work() -> None:
+    """Preferred First Name, cascading How Did You Hear first-option, and Work Experience 1 'I currently work here' inside <fieldset>."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+
+    from backend.api.main import app
+
+    client = TestClient(app, base_url=LOCAL_API)
+    url = "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/SWE_R-99/apply"
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.route("https://acme.wd5.myworkdayjobs.com/**", lambda r: r.fulfill(
+            status=200, content_type="text/html", body=WORKDAY_MY_INFO_AND_CURRENT_WORK_HTML,
+        ))
+        await page.goto(url)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        scraped = await page.evaluate("() => { window.__s = window.__TA.scrape(); return window.__s.fields; }")
+        resp = client.post("/api/autofill/resolve", json={"url": url, "fields": scraped})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        await page.evaluate("(fills) => window.__TA.applyFills(fills, window.__s.elements)", data["fills"])
+
+        dom = await page.evaluate("""() => ({
+          prefFirst: document.getElementById('pref-first').value,
+          srcChip: (document.querySelector('#src-chips li') || {}).textContent || '',
+          srcSelect: document.getElementById('src-select').value,
+          cb1: document.getElementById('workExperience-1--currentlyWorkHere').checked,
+          cb2: document.getElementById('workExperience-2--currentlyWorkHere').checked,
+        })""")
+
+        print("\nWorkday My Info + Current Work checkbox")
+        check("Preferred First Name -> Ashutosh", dom["prefFirst"], "Ashutosh")
+        check("How Did You Hear cascading -> first option (Indeed)", dom["srcChip"], "Indeed")
+        check("How Did You Hear <select> -> first non-placeholder (fair)", dom["srcSelect"], "fair")
+        check("Paytm 'I currently work here' checked inside <fieldset>", dom["cb1"], True)
+        check("Denr 'I currently work here' stays unchecked", dom["cb2"], False)
+
+        # Case 1: Live Workday How Did You Hear About Us?* — slow async XHR category
+        # open (350ms), async Loading... sub-list (550ms), activeListContainer linked
+        # via data-uxi-multiselect-id, and Row #1 radio leaf with aria-selected="true"
+        # while unchecked (aria-checked="false").
+        p_async = await browser.new_page()
+        await p_async.set_content(
+            """<!doctype html><body>
+            <div data-automation-id="formField-source">
+              <label for="src-live-in">How Did You Hear About Us?*</label>
+              <div id="wd-src-1" data-automation-id="multiSelectContainer">
+                <ul role="listbox" data-automation-id="selectedItemList" id="src-live-chips"></ul>
+                <div data-automation-id="multiselectInputContainer">
+                  <input id="src-live-in" data-automation-id="searchBox" placeholder="Search" />
+                </div>
+                <span data-automation-id="promptIcon" id="src-live-icon">▼</span>
+              </div>
+            </div>
+            <script>
+              const ms = document.getElementById('wd-src-1');
+              const icon = document.getElementById('src-live-icon');
+              const chips = document.getElementById('src-live-chips');
+              let pop = null;
+              let openTimer = null;
+              function ensurePop() {
+                if (!pop) {
+                  pop = document.createElement('div');
+                  pop.setAttribute('data-automation-id', 'activeListContainer');
+                  pop.setAttribute('role', 'listbox');
+                  document.body.appendChild(pop);
+                }
+                return pop;
+              }
+              function renderCategories() {
+                const p = ensurePop();
+                p.innerHTML = '';
+                ['Job Board', 'Social Media'].forEach((cat, idx) => {
+                  const mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+                  const leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-src-1');
+                  const opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.textContent = cat;
+                  opt.addEventListener('click', () => {
+                    p.innerHTML = '<div data-automation-id="promptOption">Loading...</div>';
+                    setTimeout(renderLeaves, 550);
+                  });
+                  leaf.appendChild(opt);
+                  mi.appendChild(leaf);
+                  p.appendChild(mi);
+                });
+              }
+              function renderLeaves() {
+                const p = ensurePop();
+                p.innerHTML = '';
+                ['LinkedIn', 'Indeed'].forEach((item, idx) => {
+                  const mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+                  const leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-src-1');
+                  const rWrap = document.createElement('div');
+                  rWrap.setAttribute('data-automation-id', 'radioBtn');
+                  const r = document.createElement('input');
+                  r.type = 'radio';
+                  r.setAttribute('aria-checked', 'false');
+                  rWrap.appendChild(r);
+                  const opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.textContent = item;
+                  const commit = () => {
+                    r.checked = true;
+                    r.setAttribute('aria-checked', 'true');
+                    const li = document.createElement('li');
+                    li.innerHTML = '<div data-automation-id="selectedItem"><p data-automation-id="promptOption">' + item + '</p></div>';
+                    chips.appendChild(li);
+                    p.remove();
+                    pop = null;
+                  };
+                  r.addEventListener('click', commit);
+                  leaf.append(rWrap, opt);
+                  mi.appendChild(leaf);
+                  p.appendChild(mi);
+                });
+              }
+              icon.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openTimer = setTimeout(renderCategories, 350);
+              });
+              // Clicking container while menu is opening toggles it closed (real Workday trap!)
+              ms.addEventListener('click', () => {
+                if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+                if (pop) { pop.remove(); pop = null; }
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_async.add_script_tag(path=str(EXT / "src" / name))
+        async_fields = await p_async.evaluate("() => { window.__s = window.__TA.scrape(); return window.__s.fields; }")
+        async_resp = client.post("/api/autofill/resolve", json={"url": url, "fields": async_fields}).json()
+        async_res = await p_async.evaluate(
+            """async (fills) => {
+                 const r = await window.__TA.applyFills(fills, window.__s.elements, null);
+                 return {
+                   applied: r.applied.length,
+                   failed: r.failed.length,
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')].map(n => n.textContent.trim()),
+                 };
+               }""",
+            async_resp["fills"],
+        )
+        check("async cascading How Did You Hear + radio row#1 aria-selected=true commits LinkedIn",
+              async_res["chips"], ["LinkedIn"])
+        check("async cascading How Did You Hear no failure", async_res["failed"], 0)
+
+        # Case 2: Search-only How Did You Hear About Us?* (bare click opens nothing; Enter search returns leaf).
+        p_search = await browser.new_page()
+        await p_search.set_content(
+            """<!doctype html><body>
+            <div data-automation-id="formField-source">
+              <label for="src-s-in">How Did You Hear About Us?*</label>
+              <div id="wd-src-2" data-automation-id="multiSelectContainer">
+                <ul role="listbox" data-automation-id="selectedItemList" id="src-s-chips"></ul>
+                <input id="src-s-in" data-automation-id="searchBox" placeholder="Search" />
+              </div>
+            </div>
+            <script>
+              const inp = document.getElementById('src-s-in');
+              const chips = document.getElementById('src-s-chips');
+              let pop = null;
+              inp.addEventListener('keydown', (e) => {
+                if (e.key !== 'Enter') return;
+                const q = (inp.value || '').trim().toLowerCase();
+                if (!q) return; // bare Enter returns nothing; requires typed query!
+                setTimeout(() => {
+                  if (!pop) {
+                    pop = document.createElement('div');
+                    pop.setAttribute('data-automation-id', 'activeListContainer');
+                    pop.setAttribute('role', 'listbox');
+                    document.body.appendChild(pop);
+                  }
+                  pop.innerHTML = '';
+                  const label = q.includes('website') ? 'Company Career Site' : 'LinkedIn Job Post';
+                  const mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-selected', 'true');
+                  const leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-src-2');
+                  const r = document.createElement('input');
+                  r.type = 'radio';
+                  r.setAttribute('aria-checked', 'false');
+                  const opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.textContent = label;
+                  const commit = () => {
+                    r.checked = true;
+                    r.setAttribute('aria-checked', 'true');
+                    const li = document.createElement('li');
+                    li.innerHTML = '<div data-automation-id="selectedItem">' + label + '</div>';
+                    chips.appendChild(li);
+                    pop.remove();
+                    pop = null;
+                  };
+                  opt.addEventListener('click', commit);
+                  r.addEventListener('click', commit);
+                  leaf.append(r, opt);
+                  mi.appendChild(leaf);
+                  pop.appendChild(mi);
+                }, 150);
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_search.add_script_tag(path=str(EXT / "src" / name))
+        s_fields = await p_search.evaluate("() => { window.__s = window.__TA.scrape(); return window.__s.fields; }")
+        s_resp = client.post("/api/autofill/resolve", json={"url": url, "fields": s_fields}).json()
+        s_res = await p_search.evaluate(
+            """async (fills) => {
+                 const r = await window.__TA.applyFills(fills, window.__s.elements, null);
+                 return {
+                   applied: r.applied.length,
+                   failed: r.failed.length,
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')].map(n => n.textContent.trim()),
+                   leftover: document.getElementById('src-s-in').value,
+                 };
+               }""",
+            s_resp["fills"],
+        )
+        check("search-only How Did You Hear selects returned leaf", len(s_res["chips"]), 1)
+        check("search-only How Did You Hear clears search input", s_res["leftover"], "")
+        check("search-only How Did You Hear no failure", s_res["failed"], 0)
+
+        # Case 3: Bare <input data-automation-id="searchBox" placeholder="Search"> for How Did You Hear resolves as combobox + pick_first=True.
+        bare_resp = client.post(
+            "/api/autofill/resolve",
+            json={
+                "url": url,
+                "fields": [{
+                    "idx": "0", "selector": "#src", "tag": "input", "type": "text",
+                    "automation": "searchBox", "placeholder": "Search",
+                    "label": "How Did You Hear About Us?*", "role": "",
+                }],
+            },
+        ).json()
+        check("bare searchBox How Did You Hear resolves as combobox", bare_resp["fills"][0]["action"], "combobox")
+        check("bare searchBox How Did You Hear sets pick_first=True", bare_resp["fills"][0]["pick_first"], True)
+        await browser.close()
+
+
+WORKDAY_SKILLS_BUGFIXES_HTML = """
+<!doctype html><meta charset="utf-8"><body>
+  <div data-automation-id="formField-skillsPrompt">
+    <label id="sk-lbl">Skills</label>
+    <ul data-automation-id="selectedItemList">
+      <li><div data-automation-id="selectedItem">Python</div></li>
+      <li><div data-automation-id="selectedItem">React Native</div></li>
+    </ul>
+    <div id="skills-wrap" data-automation-id="multiselectInputContainer">
+      <div data-automation-id="multiSelectContainer" aria-labelledby="sk-lbl">
+        <input id="sk-inp" role="combobox" data-automation-id="searchBox" placeholder="Search">
+      </div>
+    </div>
+  </div>
+  <script>
+    var TAX = {
+      java: [
+        { label: 'Java (Programming Language)', text: 'Java (Programming Language)' },
+        { label: 'JavaScript', text: 'JavaScript' }
+      ],
+      docker: [
+        { label: 'Docker', text: 'Docker' }
+      ],
+      react: [
+        { label: 'React', text: 'React' },
+        { label: 'React Native', text: 'React Native' }
+      ]
+    };
+    window.__inputValues = [];
+    window.__rowClicks = {};
+    window.__assocMode = 'owned';
+    var list = document.querySelector('[data-automation-id="selectedItemList"]');
+    var inp = document.getElementById('sk-inp');
+    var popup = null;
+
+    inp.addEventListener('input', function () {
+      window.__inputValues.push(inp.value);
+    });
+
+    function toggleChipDelayed(label, checked) {
+      setTimeout(function () {
+        var existing = [...list.querySelectorAll('li')].find(li => li.textContent.trim() === label);
+        if (!checked) { if (existing) existing.remove(); return; }
+        if (existing) return;
+        var li = document.createElement('li');
+        var d = document.createElement('div');
+        d.setAttribute('data-automation-id', 'selectedItem');
+        d.textContent = label;
+        li.appendChild(d);
+        list.appendChild(li);
+      }, 1050);
+    }
+
+    window.renderPopup = function (rows, assocId) {
+      if (!popup) {
+        popup = document.createElement('div');
+        popup.setAttribute('data-automation-widget', 'wd-popup');
+        document.body.appendChild(popup);
+      }
+      popup.setAttribute('data-associated-widget', assocId || (window.__assocMode === 'owned' ? 'skills-wrap' : 'wd-synth-999'));
+      popup.innerHTML = '';
+      rows.forEach(function (item) {
+        var mi = document.createElement('div');
+        mi.setAttribute('data-automation-id', 'menuItem');
+        mi.setAttribute('role', 'option');
+        // Real Workday structure: checkboxPanel WRAPS input[type="checkbox"]
+        // and menuItem does NOT set aria-selected.
+        var panel = document.createElement('div');
+        panel.setAttribute('data-automation-id', 'checkboxPanel');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        panel.appendChild(cb);
+        var opt = document.createElement('div');
+        opt.setAttribute('data-automation-id', 'promptOption');
+        opt.setAttribute('data-automation-label', item.label);
+        opt.textContent = item.text;
+        function flip() {
+          window.__rowClicks[item.label] = (window.__rowClicks[item.label] || 0) + 1;
+          cb.checked = !cb.checked;
+          toggleChipDelayed(item.label, cb.checked);
+        }
+        panel.addEventListener('click', function (e) { e.stopPropagation(); flip(); });
+        opt.addEventListener('click', function () { flip(); });
+        mi.append(panel, opt);
+        popup.appendChild(mi);
+      });
+    };
+
+    window.resetPopup = function () {
+      if (popup) { popup.remove(); popup = null; }
+    };
+
+    inp['__reactFiber$Quill'] = { tag: 5 };
+    inp['__reactProps$Quill'] = {
+      onKeyDown: function (e) {
+        // Tab does nothing; only Enter searches.
+        if (!e || e.key !== 'Enter') return;
+        var q = (inp.value || '').trim().toLowerCase();
+        setTimeout(function () {
+          window.renderPopup(TAX[q] || [{ label: 'No Items.', text: 'No Items.' }]);
+        }, 200);
+      }
+    };
+    document.addEventListener('keydown', function (e) {
+      if (e.target === inp) inp['__reactProps$Quill'].onKeyDown(e);
+    });
+  </script>
+</body>
+"""
+
+
+async def run_workday_skills_bugfixes() -> None:
+    """Regression suite for all 6 Skills bugs: stale popup, unowned taxonomy, nested checkboxPanel, empty-input race, skill cap, false green."""
+    from playwright.async_api import async_playwright
+    from backend.applier.profile import ApplicantProfile
+    from backend.applier.sections import skill_list
+
+    print("\nWorkday skills bugfixes — stale popup, unowned taxonomy, checkboxPanel, input race, cap, false green")
+
+    # Keep all profile skills (no 20-skill truncation).
+    many = ", ".join(f"Skill{i}" for i in range(1, 36))
+    check("skill_list keeps all 35 profile skills", len(skill_list(ApplicantProfile(skills=many))), 35)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(WORKDAY_SKILLS_BUGFIXES_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        # Bugs 1, 3, 4, 6a:
+        # - Pre-open stale owned popup ("Accounting", "Marketing") so Tab sees stale rows;
+        #   Enter fallback must still run!
+        # - checkboxPanel wraps input[type="checkbox"] with 1050ms delayed chip and no aria-selected;
+        #   must NOT double-click/untick!
+        # - Pre-existing "React Native" must NOT suppress "React"!
+        # - No mid-loop "" input event between skills!
+        res1 = await page.evaluate(
+            """async () => {
+                 window.__assocMode = 'owned';
+                 window.__inputValues = [];
+                 window.__rowClicks = {};
+                 window.renderPopup([{ label: 'Accounting', text: 'Accounting' }, { label: 'Marketing', text: 'Marketing' }], 'skills-wrap');
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Java',
+                      values: ['Java', 'Docker', 'React'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   clicks: window.__rowClicks,
+                   inputs: window.__inputValues,
+                   finalInput: document.getElementById('sk-inp').value,
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("stale owned popup did not block Enter + React Native did not skip React",
+              res1["chips"],
+              ["Python", "React Native", "Java (Programming Language)", "Docker", "React"])
+        check("nested checkboxPanel clicked exactly once per skill (no untick)",
+              res1["clicks"],
+              {"Java (Programming Language)": 1, "Docker": 1, "React": 1})
+        # Input sequence should have no "" between Java, Docker, React — only one "" at the very end.
+        mid_inputs = res1["inputs"][:-1]
+        check("no mid-loop empty input events between skills", "" in mid_inputs, False)
+        check("search box cleared once after loop", res1["finalInput"], "")
+        check("skills applied", res1["applied"], 1)
+
+        # Bug 2: freshly opened unowned popup (synthetic data-associated-widget)
+        # must still match Workday taxonomy prefix "Java (Programming Language)".
+        page2 = await browser.new_page()
+        page2.on("pageerror", lambda e: errors.append(str(e)))
+        await page2.set_content(WORKDAY_SKILLS_BUGFIXES_HTML)
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page2.add_script_tag(path=str(EXT / "src" / name))
+        res2 = await page2.evaluate(
+            """async () => {
+                 window.__assocMode = 'unowned';
+                 window.resetPopup();
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Java',
+                      values: ['Java'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("fresh unowned popup still commits taxonomy label Java (Programming Language)",
+              "Java (Programming Language)" in res2["chips"], True)
+        check("unowned taxonomy commit applied", res2["applied"], 1)
+
+        # Bug 6b: pre-existing "Python" + missing "Cobol" must report failed (not false green).
+        res3 = await page2.evaluate(
+            """async () => {
+                 window.__assocMode = 'owned';
+                 window.resetPopup();
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'Python',
+                      values: ['Python', 'Cobol'], label: 'Skills' }],
+                   S.elements, null
+                 );
+                 return { applied: res.applied.length, failed: res.failed.length };
+               }"""
+        )
+        check("0 new skills added with pre-existing chip is not false green", res3["applied"], 0)
+        check("0 new skills added reports failure", res3["failed"], 1)
+
+        # Live Workday DOM regression (observed 2026-12-18):
+        # - multiSelectContainer wraps multiselectInputContainer (must scrape as 1 field)
+        # - selectedItemList has role="listbox" AND child <p data-automation-id="promptOption">
+        #   (must NEVER be mistaken for the search results popup!)
+        # - activeListContainer has assoc=null and ties back via data-uxi-multiselect-id
+        # - Row #1 has aria-selected="true" (keyboard highlight) while unchecked
+        #   (aria-label="Caching not checked", data-automationcheckboxchecked="false",
+        #    input[type="checkbox" aria-checked="false"]) — MUST still be clicked!
+        # - Existing "Structured Query Language (SQL)" chip skips "SQL".
+        page3 = await browser.new_page()
+        page3.on("pageerror", lambda e: errors.append(str(e)))
+        await page3.set_content(
+            """<!doctype html><meta charset="utf-8"><body>
+            <div data-automation-id="formField-skills" data-fkit-id="skills--skills">
+              <label for="skills--skills">Type to Add Skills</label>
+              <div data-automation-id="multiSelectContainer" id="wd-ms-1"
+                   data-uxi-element-id="wd-ms-1" data-uxi-widget-type="multiselect">
+                <div data-automation-id="multiselectInputContainer">
+                  <div data-automation-id="monikerSearchBox">
+                    <input id="skills--skills" data-automation-id="searchBox"
+                           data-uxi-multiselect-id="wd-ms-1" placeholder="Search">
+                  </div>
+                  <ul role="listbox" data-automation-id="selectedItemList"
+                      aria-label="items selected" data-uxi-multiselect-id="wd-ms-1">
+                    <li role="presentation" data-automation-id="menuItem">
+                      <div role="option" data-automation-id="selectedItem">
+                        <div data-automation-id="DELETE_charm"></div>
+                        <p data-automation-id="promptOption" data-automation-label="Structured Query Language (SQL)">Structured Query Language (SQL)</p>
+                      </div>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+            <script>
+              var list = document.querySelector('[data-automation-id="selectedItemList"]');
+              var inp = document.getElementById('skills--skills');
+              var pop = null;
+              var TAX = {
+                caching: ['Caching', 'Web Caching'],
+                docker: ['Docker', 'Docker Compose'],
+              };
+              function addChip(label) {
+                var li = document.createElement('li');
+                li.setAttribute('data-automation-id', 'menuItem');
+                li.innerHTML = '<div role="option" data-automation-id="selectedItem"><p data-automation-id="promptOption" data-automation-label="' + label + '">' + label + '</p></div>';
+                list.appendChild(li);
+              }
+              function openMenu(items) {
+                if (!pop) {
+                  pop = document.createElement('div');
+                  pop.setAttribute('data-automation-id', 'activeListContainer');
+                  pop.setAttribute('role', 'listbox');
+                  document.body.appendChild(pop);
+                }
+                pop.innerHTML = '';
+                items.forEach(function (label, idx) {
+                  var mi = document.createElement('div');
+                  mi.setAttribute('data-automation-id', 'menuItem');
+                  mi.setAttribute('role', 'option');
+                  mi.setAttribute('aria-label', label + ' not checked');
+                  // Row #1 is highlighted with aria-selected="true" even when NOT checked!
+                  mi.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+                  mi.setAttribute('data-automation-selected', idx === 0 ? 'true' : 'false');
+                  var leaf = document.createElement('div');
+                  leaf.setAttribute('data-automation-id', 'promptLeafNode');
+                  leaf.setAttribute('data-automation-checked', 'Not Checked');
+                  leaf.setAttribute('data-uxi-multiselect-id', 'wd-ms-1');
+                  leaf.setAttribute('data-uxi-multiselectlistitem-isselected', 'false');
+                  var cbWrap = document.createElement('div');
+                  cbWrap.setAttribute('data-automation-id', 'checkbox');
+                  cbWrap.setAttribute('data-automationcheckboxchecked', 'false');
+                  var cb = document.createElement('input');
+                  cb.type = 'checkbox';
+                  cb.setAttribute('aria-checked', 'false');
+                  cb.setAttribute('data-automation-id', 'checkboxPanel');
+                  cbWrap.appendChild(cb);
+                  var opt = document.createElement('div');
+                  opt.setAttribute('data-automation-id', 'promptOption');
+                  opt.setAttribute('data-automation-label', label);
+                  opt.textContent = label;
+                  opt.addEventListener('click', function () {
+                    cb.checked = true;
+                    cb.setAttribute('aria-checked', 'true');
+                    cbWrap.setAttribute('data-automationcheckboxchecked', 'true');
+                    leaf.setAttribute('data-automation-checked', 'Checked');
+                    leaf.setAttribute('data-uxi-multiselectlistitem-isselected', 'true');
+                    addChip(label);
+                  });
+                  leaf.append(cbWrap, opt);
+                  mi.appendChild(leaf);
+                  pop.appendChild(mi);
+                });
+              }
+              inp['__reactFiber$Quill'] = { tag: 5 };
+              inp['__reactProps$Quill'] = {
+                onKeyDown: function (e) {
+                  if (!e || e.key !== 'Enter') return;
+                  var q = (inp.value || '').trim().toLowerCase();
+                  setTimeout(function () { openMenu(TAX[q] || []); }, 150);
+                }
+              };
+              document.addEventListener('keydown', function (e) {
+                if (e.target === inp) inp['__reactProps$Quill'].onKeyDown(e);
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page3.add_script_tag(path=str(EXT / "src" / name))
+        live = await page3.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'multiselect', value: 'SQL',
+                      values: ['SQL', 'Caching', 'Docker'], label: 'Type to Add Skills' }],
+                   S.elements, null
+                 );
+                 return {
+                   scrapedCount: S.fields.length,
+                   chips: [...document.querySelectorAll('[data-automation-id="selectedItem"]')]
+                            .map(n => n.textContent.trim()),
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                 };
+               }"""
+        )
+        check("live Workday nested multiSelectContainer scrapes as 1 field", live["scrapedCount"], 1)
+        check("live Workday activeListContainer + row#1 aria-selected=true commits Caching & Docker (and keeps SQL)",
+              live["chips"],
+              ["Structured Query Language (SQL)", "Caching", "Docker"])
+        check("live Workday skills applied", live["applied"], 1)
+        check("live Workday skills no failure", live["failed"], 0)
+        long_val = await page3.evaluate(
+            """() => {
+                 const list = document.querySelector('[data-automation-id="selectedItemList"]');
+                 for (let i = 0; i < 12; i += 1) {
+                   const li = document.createElement('li');
+                   li.innerHTML = '<div data-automation-id="selectedItem"><p data-automation-id="promptOption">SkillNumberLongName' + i + '</p></div>';
+                   list.appendChild(li);
+                 }
+                 return window.__TA.scrape().fields[0].value;
+               }"""
+        )
+        check("selectedItemList value is not truncated at 120 chars", "SkillNumberLongName11" in long_val, True)
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+async def run_stop_filling() -> None:
+    """Stop filling button: appears during fill, halts slow multiselect immediately, broadcasts TA_STOP, allows refill."""
+    from playwright.async_api import async_playwright
+
+    print("\nStop filling button — halts mid-fill, broadcasts TA_STOP, cleans up state")
+    shadow = "document.getElementById('Quill-widget-host').shadowRoot"
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(
+            """<!doctype html><meta charset="utf-8"><body>
+            <h2>Job application</h2>
+            <form>
+              <label for="fn">First Name</label><input id="fn" type="text">
+              <div data-automation-id="formField-skills">
+                <label id="sk-l">Skills</label>
+                <div id="sk-w" data-automation-id="multiSelectContainer" role="combobox" aria-labelledby="sk-l">
+                  <ul data-automation-id="selectedItemList"></ul>
+                  <input id="sk-i" data-automation-id="searchBox" placeholder="Search">
+                </div>
+              </div>
+              <label for="ln">Last Name</label><input id="ln" type="text">
+            </form>
+            <script>
+              document.getElementById('sk-i')['__reactProps$Quill'] = { onKeyDown() {} };
+            </script>
+            </body>"""
+        )
+        await page.evaluate(
+            """() => {
+                 window.__sent = [];
+                 window.chrome = {
+                   runtime: {
+                     id: 'test-ext',
+                     sendMessage(msg, cb) {
+                       window.__sent.push(msg);
+                       if (msg.type === 'ping') return cb({ ok: true, data: { name: 'A', ready: true, has_resume: true } });
+                       if (msg.type === 'resolve') {
+                         const fields = msg.payload.fields;
+                         const byId = (id) => fields.find((f) => f.id === id);
+                         const fills = [
+                           { idx: byId('fn').idx, selector: '#fn', label: 'First Name', action: 'text', value: 'Ashutosh', key: 'first_name', confidence: 'high' },
+                           { idx: byId('sk-w').idx, selector: '#sk-w', label: 'Skills', action: 'multiselect', value: 'S1',
+                             values: ['S1','S2','S3','S4','S5','S6','S7','S8','S9','S10'], key: 'skills', confidence: 'low' },
+                           { idx: byId('ln').idx, selector: '#ln', label: 'Last Name', action: 'text', value: 'Jha', key: 'last_name', confidence: 'high' },
+                         ];
+                         return cb({ ok: true, data: { fills, unresolved: [], sections_needed: {}, job_title: '', company: '', ats: 'workday', known_job: false, has_resume: true } });
+                       }
+                       cb({ ok: true });
+                     },
+                     onMessage: { addListener() {} },
+                   },
+                 };
+               }"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+
+        await page.wait_for_selector("#Quill-widget-host", state="attached", timeout=5000)
+        stop_hidden_before = await page.evaluate(f"() => {shadow}.querySelector('[data-stop]').hidden")
+        check("stop button hidden before fill", stop_hidden_before, True)
+
+        # Start filling; it will enter the slow 10-skill multiselect.
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_timeout(350)
+
+        during = await page.evaluate(
+            f"""() => ({{
+                  stopHidden: {shadow}.querySelector('[data-stop]').hidden,
+                  fillDisabled: {shadow}.querySelector('[data-fill]').disabled,
+                }})"""
+        )
+        check("stop button visible during fill", during["stopHidden"], False)
+        check("autofill button disabled during fill", during["fillDisabled"], True)
+
+        # Click Stop filling and measure how quickly the fill settles.
+        t0 = asyncio.get_event_loop().time()
+        await page.evaluate(f"() => {shadow}.querySelector('[data-stop]').click()")
+        await page.wait_for_function(
+            f"() => !{shadow}.querySelector('[data-fill]').disabled",
+            timeout=3000,
+        )
+        elapsed_ms = (asyncio.get_event_loop().time() - t0) * 1000
+
+        after = await page.evaluate(
+            f"""() => ({{
+                  stopHidden: {shadow}.querySelector('[data-stop]').hidden,
+                  msg: {shadow}.querySelector('[data-msg]').textContent,
+                  fn: document.getElementById('fn').value,
+                  ln: document.getElementById('ln').value,
+                  failedMarks: document.querySelectorAll('.ta-mark-fail').length,
+                  broadcastStop: window.__sent.some(m => m.type === 'broadcast' && m.message && m.message.type === 'TA_STOP'),
+                }})"""
+        )
+        check("stopped quickly (< 1.5s)", elapsed_ms < 1500, True)
+        check("stop button hidden again after stop", after["stopHidden"], True)
+        check("message says Stopped filling", "Stopped filling" in after["msg"], True)
+        check("TA_STOP broadcast to child frames", after["broadcastStop"], True)
+        check("field before stop was filled", after["fn"], "Ashutosh")
+        check("field after stop was not touched", after["ln"], "")
+        check("interrupted field not marked red fail", after["failedMarks"], 0)
+
+        # A subsequent run after stopping resets cancellation and fills normally.
+        await page.evaluate(
+            """() => {
+                 const prev = window.chrome.runtime.sendMessage;
+                 window.chrome.runtime.sendMessage = (msg, cb) => {
+                   if (msg.type === 'resolve') {
+                     const ln = msg.payload.fields.find((f) => f.id === 'ln');
+                     return cb({ ok: true, data: {
+                       fills: [{ idx: ln.idx, selector: '#ln', label: 'Last Name', action: 'text', value: 'Jha', key: 'last_name', confidence: 'high' }],
+                       unresolved: [], sections_needed: {}, job_title: '', company: '', ats: 'workday', known_job: false, has_resume: true,
+                     } });
+                   }
+                   return prev(msg, cb);
+                 };
+               }"""
+        )
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_function(
+            f"() => document.getElementById('ln').value === 'Jha' && !{shadow}.querySelector('[data-fill]').disabled",
+            timeout=3000,
+        )
+        ln_after_retry = await page.evaluate("() => document.getElementById('ln').value")
+        check("subsequent fill works after stopping", ln_after_retry, "Jha")
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+async def run_replace_resume_and_texts() -> None:
+    """Replace pre-filled text fields and delete+reupload an existing resume without touching cover letters or section delete buttons."""
+    from fastapi.testclient import TestClient
+    from playwright.async_api import async_playwright
+    from backend.api.main import app
+
+    print("\nReplace pre-filled texts and replace already-uploaded resume")
+    shadow = "document.getElementById('Quill-widget-host').shadowRoot"
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        # Scenario A: file input present alongside uploaded resume (remounts on delete),
+        # plus pre-filled texts, cover letter item (must NOT delete), and workExperience delete button (must NOT click).
+        page = await browser.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content(
+            """<!doctype html><body>
+            <form>
+              <div data-automation-id="workExperience-1">
+                <button type="button" data-automation-id="panel-set-delete-button" id="exp-del">Delete</button>
+                <div data-automation-id="formField-jobTitle">
+                  <label for="jt">Job Title</label>
+                  <input id="jt" type="text" value="Old Outdated Title" />
+                </div>
+                <div data-automation-id="formField-roleDescription">
+                  <label for="rd">Role Description</label>
+                  <textarea id="rd">Stale bullets from last year</textarea>
+                </div>
+              </div>
+              <div data-automation-id="formField-custom">
+                <label for="why">Why do you want to join Acme?</label>
+                <textarea id="why">Keep my hand-written answer</textarea>
+              </div>
+              <div data-automation-id="resumeSection">
+                <h3>Resume</h3>
+                <div data-automation-id="file-upload-item" id="old-resume-item">
+                  <div data-automation-id="file-upload-item-name">Old_Resume.pdf</div>
+                  <button type="button" data-automation-id="delete-file" id="del-resume" aria-label="Delete">Delete</button>
+                </div>
+                <div id="resume-drop" data-automation-id="file-upload-drop-zone">
+                  <input id="resume-input" type="file" data-automation-id="file-upload-input-ref" />
+                </div>
+              </div>
+              <div data-automation-id="formField-coverLetter">
+                <label>Cover Letter</label>
+                <div data-automation-id="file-upload-item" id="old-cover-item">
+                  <div data-automation-id="file-upload-item-name">Old_Cover.pdf</div>
+                  <button type="button" data-automation-id="delete-file" id="del-cover" aria-label="Delete">Delete</button>
+                </div>
+              </div>
+            </form>
+            <script>
+              window.__log = { expDel: 0, coverDel: 0, resumeDel: 0, uploadedName: '' };
+              document.getElementById('exp-del').addEventListener('click', () => { window.__log.expDel += 1; });
+              document.getElementById('del-cover').addEventListener('click', () => {
+                window.__log.coverDel += 1;
+                document.getElementById('old-cover-item').remove();
+              });
+              function wireInput(inp) {
+                inp.addEventListener('change', () => {
+                  window.__log.uploadedName = inp.files && inp.files[0] ? inp.files[0].name : '';
+                });
+              }
+              wireInput(document.getElementById('resume-input'));
+              document.getElementById('del-resume').addEventListener('click', () => {
+                window.__log.resumeDel += 1;
+                setTimeout(() => {
+                  const item = document.getElementById('old-resume-item');
+                  if (item) item.remove();
+                  // Simulate React remounting a fresh file input after deletion
+                  const drop = document.getElementById('resume-drop');
+                  drop.innerHTML = '<input id="resume-input-fresh" type="file" data-automation-id="file-upload-input-ref" />';
+                  wireInput(document.getElementById('resume-input-fresh'));
+                }, 120);
+              });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+        scraped = await page.evaluate("() => window.__TA.scrape().fields")
+        client = TestClient(app, base_url=LOCAL_API)
+        resolved = client.post(
+            "/api/autofill/resolve",
+            json={"url": "https://acme.wd5.myworkdayjobs.com/en-US/careers/job/SWE/apply", "fields": scraped},
+        ).json()
+        b64 = "JVBERi0xLjQK"  # "%PDF-1.4\n"
+        out = await page.evaluate(
+            """async ({ fills, b64 }) => {
+                 const S = window.__TA.scrape();
+                 const file = window.__TA.base64ToFile(b64, 'Ashutosh_Tailored.pdf', 'application/pdf');
+                 const res = await window.__TA.applyFills(fills, S.elements, file);
+                 return {
+                   applied: res.applied.length,
+                   failed: res.failed.length,
+                   jt: document.getElementById('jt').value,
+                   rd: document.getElementById('rd').value,
+                   why: document.getElementById('why').value,
+                   oldResumeGone: !document.getElementById('old-resume-item'),
+                   coverStillThere: !!document.getElementById('old-cover-item'),
+                   log: window.__log,
+                 };
+               }""",
+            {"fills": resolved["fills"], "b64": b64},
+        )
+        check("pre-filled Job Title replaced on normal Autofill", out["jt"], "Software Engineer")
+        check("pre-filled Role Description replaced on normal Autofill",
+              "Migrated 5M deployed devices" in out["rd"], True)
+        check("unknown custom answer preserved", out["why"], "Keep my hand-written answer")
+        check("old uploaded resume was deleted", out["oldResumeGone"], True)
+        check("delete-file clicked once for resume", out["log"]["resumeDel"], 1)
+        check("new resume uploaded to remounted file input", out["log"]["uploadedName"], "Ashutosh_Tailored.pdf")
+        check("Work Experience delete button NOT clicked", out["log"]["expDel"], 0)
+        check("Cover Letter delete button NOT clicked", out["log"]["coverDel"], 0)
+        check("Cover Letter still present", out["coverStillThere"], True)
+        check("no failures in Scenario A", out["failed"], 0)
+
+        # Scenario C: null resumeFile must NEVER delete an existing uploaded resume.
+        page_null = await browser.new_page()
+        page_null.on("pageerror", lambda e: errors.append(str(e)))
+        await page_null.set_content(
+            """<!doctype html><body>
+            <div data-automation-id="resumeSection">
+              <div data-automation-id="file-upload-item" id="keep-item">
+                <button type="button" data-automation-id="delete-file" id="del-keep">Delete</button>
+              </div>
+              <input id="f" type="file" />
+            </div>
+            <script>
+              window.__deleted = false;
+              document.getElementById('del-keep').addEventListener('click', () => { window.__deleted = true; });
+            </script>
+            </body>"""
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await page_null.add_script_tag(path=str(EXT / "src" / name))
+        null_res = await page_null.evaluate(
+            """async () => {
+                 const S = window.__TA.scrape();
+                 const res = await window.__TA.applyFills(
+                   [{ idx: S.fields[0].idx, action: 'file', key: 'resume', label: 'Resume' }],
+                   S.elements, null
+                 );
+                 return { deleted: window.__deleted, failed: res.failed.length };
+               }"""
+        )
+        check("missing replacement resume never deletes existing upload", null_res["deleted"], False)
+        check("missing replacement resume reports failure", null_res["failed"], 1)
+
+        # Scenario B: portal hides <input type="file"> until old resume is deleted; content.js handles it end-to-end.
+        page_hidden = await browser.new_page()
+        page_hidden.on("pageerror", lambda e: errors.append(str(e)))
+        await page_hidden.set_content(
+            """<!doctype html><body>
+            <form>
+              <div data-automation-id="resumeSection">
+                <h3>Resume</h3>
+                <div data-automation-id="file-upload-item" id="hidden-old-item">
+                  <div data-automation-id="file-upload-item-name">Legacy_Resume.pdf</div>
+                  <button type="button" data-automation-id="delete-file" id="hidden-del" aria-label="Delete">Delete</button>
+                </div>
+                <div id="mount-point"></div>
+              </div>
+            </form>
+            <script>
+              window.__hiddenUploaded = '';
+              document.getElementById('hidden-del').addEventListener('click', () => {
+                setTimeout(() => {
+                  const it = document.getElementById('hidden-old-item');
+                  if (it) it.remove();
+                  document.getElementById('mount-point').innerHTML =
+                    '<input id="late-file" type="file" data-automation-id="file-upload-input-ref" />';
+                  const inp = document.getElementById('late-file');
+                  inp.addEventListener('change', () => {
+                    window.__hiddenUploaded = inp.files && inp.files[0] ? inp.files[0].name : '';
+                  });
+                }, 120);
+              });
+            </script>
+            </body>"""
+        )
+        await page_hidden.evaluate(
+            """(b64) => {
+                 window.__onMessage = null;
+                 window.chrome = {
+                   runtime: {
+                     id: 'test-ext',
+                     getURL: (p) => '',
+                     onMessage: { addListener: (fn) => { window.__onMessage = fn; } },
+                     sendMessage: (msg, cb) => {
+                       if (msg.type === 'ping') return cb({ ok: true, data: { name: 'Ashutosh', ready: true, has_resume: true } });
+                       if (msg.type === 'resolve') {
+                         return cb({ ok: true, data: {
+                           fills: [], unresolved: [], sections_needed: {},
+                           job_title: 'SWE', company: 'Acme', ats: 'workday', known_job: true, has_resume: true,
+                         } });
+                       }
+                       if (msg.type === 'resume') {
+                         return cb({ ok: true, data: {
+                           filename: 'Ashutosh_New.pdf', mime: 'application/pdf', b64, tailored: true, job_id: 'j1',
+                         } });
+                       }
+                       cb({ ok: true, data: {} });
+                     },
+                   },
+                 };
+               }""",
+            b64,
+        )
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await page_hidden.add_script_tag(path=str(EXT / "src" / name))
+        await page_hidden.evaluate("() => window.__onMessage({ type: 'TA_SHOW' }, {}, () => {})")
+        await page_hidden.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        await page_hidden.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page_hidden.wait_for_function(
+            "() => window.__hiddenUploaded === 'Ashutosh_New.pdf'", timeout=5000
+        )
+        hidden_out = await page_hidden.evaluate(
+            "() => ({ uploaded: window.__hiddenUploaded, oldGone: !document.getElementById('hidden-old-item') })"
+        )
+        check("hidden file input: old resume deleted", hidden_out["oldGone"], True)
+        check("hidden file input: new resume uploaded after mount", hidden_out["uploaded"], "Ashutosh_New.pdf")
+        check("no page errors", errors, [])
+        await browser.close()
+
+
+async def run_auto_next_page() -> None:
+    """
+    Auto next page option:
+      - OFF by default: clean fill never advances.
+      - ON: chains Step 1 -> Step 2 -> Step 3 (Review), auto-filling each step,
+        and NEVER clicks Submit (even when Submit uses pageFooterNextButton).
+      - Stops on unresolved required fields, pre-existing page errors, and
+        post-click validation errors (never loops).
+      - Refuses native <button type="submit">Continue</button> on single-page
+        application forms.
+    """
+    print("\nAuto next page — multi-step chain, error blockers, never submits")
+    from playwright.async_api import async_playwright
+
+    shadow = "document.getElementById('Quill-widget-host').shadowRoot"
+
+    def wire_mock_chrome(resolve_fn_js: str) -> str:
+        return f"""() => {{
+          window.__store = {{}};
+          window.__listeners = [];
+          window.chrome = {{
+            storage: {{
+              local: {{
+                get: (k, cb) => cb({{ [k]: window.__store[k] }}),
+                set: (obj) => Object.assign(window.__store, obj),
+              }},
+              onChanged: {{ addListener: () => {{}} }},
+            }},
+            runtime: {{
+              id: 'test-ext',
+              getURL: (p) => '',
+              onMessage: {{ addListener: (fn) => window.__listeners.push(fn) }},
+              sendMessage: (msg, cb) => {{
+                if (msg.type === 'ping') return cb({{ ok: true, data: {{ ready: true, has_resume: true, name: 'Ashutosh' }} }});
+                if (msg.type === 'resolve') return cb(({resolve_fn_js})(msg.payload));
+                return cb({{ ok: true, data: {{}} }});
+              }},
+            }},
+          }};
+          window.__TA = window.__TA || {{}};
+          window.__TA.autoNextDelayMs = 40;
+          window.__TA.autoNextPollMs = 40;
+          window.__TA.autoNextSettleMs = 40;
+          window.__TA.autoNextWaitMs = 1500;
+        }}"""
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        errors: list[str] = []
+
+        # ── Scenario 1: 3-step Workday wizard (Step 1 -> Step 2 -> Review/Submit) ──
+        page = await browser.new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content("""<!doctype html><body>
+          <div id="wizard"></div>
+          <script>
+            window.__step = 1;
+            window.__nextClicks = 0;
+            window.__submitted = false;
+            window.__saved = {};
+            function render() {
+              const root = document.getElementById('wizard');
+              if (window.__step === 1) {
+                root.innerHTML = `
+                  <div data-automation-id="progressBarActiveStep">Step 1 of 3 My Information</div>
+                  <h1>My Information</h1>
+                  <div data-automation-id="formField-firstName">
+                    <label for="f-first">First Name*</label>
+                    <input id="f-first" type="text" required />
+                  </div>
+                  <div data-automation-id="formField-email">
+                    <label for="f-email">Email Address*</label>
+                    <input id="f-email" type="email" required />
+                  </div>
+                  <button id="next-btn" type="submit" data-automation-id="pageFooterNextButton">Save and Continue</button>
+                `;
+                document.getElementById('next-btn').addEventListener('click', (e) => {
+                  e.preventDefault();
+                  window.__nextClicks += 1;
+                  window.__saved.first = document.getElementById('f-first').value;
+                  window.__saved.email = document.getElementById('f-email').value;
+                  window.__step = 2;
+                  setTimeout(render, 60);
+                });
+              } else if (window.__step === 2) {
+                root.innerHTML = `
+                  <div data-automation-id="progressBarActiveStep">Step 2 of 3 My Experience</div>
+                  <h1>My Experience</h1>
+                  <div data-automation-id="formField-city">
+                    <label for="f-city">City*</label>
+                    <input id="f-city" type="text" required />
+                  </div>
+                  <button id="next-btn" type="submit" data-automation-id="pageFooterNextButton">Save and Continue</button>
+                `;
+                document.getElementById('next-btn').addEventListener('click', (e) => {
+                  e.preventDefault();
+                  window.__nextClicks += 1;
+                  window.__saved.city = document.getElementById('f-city').value;
+                  window.__step = 3;
+                  setTimeout(render, 60);
+                });
+              } else {
+                // Deliberate trap: Submit rendered under pageFooterNextButton!
+                root.innerHTML = `
+                  <div data-automation-id="progressBarActiveStep">Step 3 of 3 Review</div>
+                  <h1>Review</h1>
+                  <p>Please review your application before submitting.</p>
+                  <button id="submit-btn" type="submit" data-automation-id="pageFooterNextButton">Submit</button>
+                `;
+                document.getElementById('submit-btn').addEventListener('click', (e) => {
+                  e.preventDefault();
+                  window.__submitted = true;
+                });
+              }
+            }
+            render();
+          </script>
+        </body>""")
+
+        resolve_js = """(payload) => {
+          const fills = [];
+          const unresolved = [];
+          for (const f of payload.fields) {
+            const lbl = (f.label || '').toLowerCase();
+            if (lbl.includes('first name')) fills.push({ idx: f.idx, selector: f.selector, action: 'text', value: 'Ashutosh', label: f.label, confidence: 'high' });
+            else if (lbl.includes('email')) fills.push({ idx: f.idx, selector: f.selector, action: 'text', value: 'ashutosh@example.com', label: f.label, confidence: 'high' });
+            else if (lbl.includes('city')) fills.push({ idx: f.idx, selector: f.selector, action: 'text', value: 'Noida', label: f.label, confidence: 'high' });
+            else if (f.required) unresolved.push(f.label);
+          }
+          return { ok: true, data: { fills, unresolved, sections_needed: {}, job_title: 'SWE', company: 'Acme', ats: 'workday', known_job: true, has_resume: true } };
+        }"""
+        await page.evaluate(wire_mock_chrome(resolve_js))
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+        await page.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await page.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+
+        # Default OFF: filling Step 1 stays on Step 1.
+        default_checked = await page.evaluate(f"() => {shadow}.querySelector('[data-auto-next]').checked")
+        check("Auto next page defaults to OFF", default_checked, False)
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_function("() => document.getElementById('f-first').value === 'Ashutosh'", timeout=3000)
+        await page.wait_for_timeout(300)
+        check("OFF: stays on Step 1 after clean fill", await page.evaluate("() => window.__step"), 1)
+        check("OFF: Next button not clicked", await page.evaluate("() => window.__nextClicks"), 0)
+
+        # Turn ON: chains Step 1 -> Step 2 (auto-fills City) -> Step 3 (Review) and NEVER clicks Submit!
+        await page.evaluate(f"() => {shadow}.querySelector('[data-auto-next]').click()")
+        check("ON persisted to chrome.storage.local", await page.evaluate("() => window.__store.autoNextPage"), True)
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_function("() => window.__step === 3", timeout=5000)
+        await page.wait_for_timeout(350)
+        out = await page.evaluate(f"""() => ({{
+          step: window.__step,
+          clicks: window.__nextClicks,
+          submitted: window.__submitted,
+          saved: window.__saved,
+          msg: {shadow}.querySelector('[data-msg]').textContent,
+        }})""")
+        check("ON: advanced through Step 1 & Step 2 to Step 3 (Review)", out["step"], 3)
+        check("ON: filled Step 1 First Name", out["saved"].get("first"), "Ashutosh")
+        check("ON: auto-filled Step 2 City", out["saved"].get("city"), "Noida")
+        check("ON: NEVER clicked Submit on Review step", out["submitted"], False)
+        check("ON: tells user to review before submitting", "review" in out["msg"].lower(), True)
+
+        # ── Scenario 2: Stops on unresolved required question ──
+        p_todo = await browser.new_page()
+        p_todo.on("pageerror", lambda e: errors.append(str(e)))
+        await p_todo.set_content("""<!doctype html><body>
+          <div data-automation-id="progressBarActiveStep">Step 1 of 3 Application Questions</div>
+          <label for="q-first">First Name*</label><input id="q-first" type="text" required />
+          <label for="q-why">Why do you want to join Acme?*</label><textarea id="q-why" required></textarea>
+          <button id="next-btn" type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+          <script>
+            window.__nextClicked = false;
+            document.getElementById('next-btn').addEventListener('click', () => { window.__nextClicked = true; });
+          </script>
+        </body>""")
+        await p_todo.evaluate(wire_mock_chrome(resolve_js))
+        await p_todo.evaluate("() => { window.__store.autoNextPage = true; }")
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await p_todo.add_script_tag(path=str(EXT / "src" / name))
+        await p_todo.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await p_todo.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        await p_todo.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await p_todo.wait_for_function("() => document.getElementById('q-first').value === 'Ashutosh'", timeout=3000)
+        await p_todo.wait_for_timeout(350)
+        check("unresolved required question blocks auto-next", await p_todo.evaluate("() => window.__nextClicked"), False)
+
+        # ── Scenario 3: Stops on visible page error & post-click validation rejection (no loop) ──
+        p_err = await browser.new_page()
+        p_err.on("pageerror", lambda e: errors.append(str(e)))
+        await p_err.set_content("""<!doctype html><body>
+          <div data-automation-id="progressBarActiveStep">Step 1 of 3 My Information</div>
+          <label for="e-first">First Name*</label><input id="e-first" type="text" required />
+          <div id="err-box" role="alert" style="display:none"></div>
+          <button id="next-btn" type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+          <script>
+            window.__clicks = 0;
+            document.getElementById('next-btn').addEventListener('click', () => {
+              window.__clicks += 1;
+              const box = document.getElementById('err-box');
+              box.style.display = 'block';
+              box.textContent = 'Error: Please enter a valid postal code';
+            });
+          </script>
+        </body>""")
+        await p_err.evaluate(wire_mock_chrome(resolve_js))
+        await p_err.evaluate("() => { window.__store.autoNextPage = true; }")
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await p_err.add_script_tag(path=str(EXT / "src" / name))
+        await p_err.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await p_err.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        await p_err.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await p_err.wait_for_function("() => window.__clicks === 1", timeout=3000)
+        await p_err.wait_for_timeout(400)
+        err_out = await p_err.evaluate(f"""() => ({{
+          clicks: window.__clicks,
+          msg: {shadow}.querySelector('[data-msg]').textContent,
+        }})""")
+        check("post-click validation error stops without retrying", err_out["clicks"], 1)
+        check("post-click validation error surfaces portal error", "postal code" in err_out["msg"].lower(), True)
+
+        # ── Scenario 4: Native <button type="submit">Continue</button> on application form is REFUSED ──
+        p_sub = await browser.new_page()
+        p_sub.on("pageerror", lambda e: errors.append(str(e)))
+        await p_sub.set_content("""<!doctype html><body>
+          <form onsubmit="window.__formSubmitted = true; return false;">
+            <label for="s-email">Email</label>
+            <input id="s-email" type="email" value="a@b.com" required />
+            <button type="submit">Continue</button>
+          </form>
+        </body>""")
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_sub.add_script_tag(path=str(EXT / "src" / name))
+        found_unsafe = await p_sub.evaluate("() => window.__TA.findNextButton() !== null")
+        check("native submitter 'Continue' on email form refused", found_unsafe, False)
+
+        # ── Scenario 5: Visible pre-existing error blocks before clicking Next ──
+        p_pre = await browser.new_page()
+        p_pre.on("pageerror", lambda e: errors.append(str(e)))
+        await p_pre.set_content("""<!doctype html><body>
+          <label for="p-first">First Name*</label><input id="p-first" type="text" value="Ashutosh" required />
+          <div data-automation-id="errorMessage">Invalid phone number</div>
+          <button type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+        </body>""")
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_pre.add_script_tag(path=str(EXT / "src" / name))
+        blockers = await p_pre.evaluate("() => window.__TA.pageBlockers()")
+        check("pre-existing errorMessage detected as blocker", blockers["ok"], False)
+
+        check("no page errors", errors, [])
+        await browser.close()
+
 
 async def main() -> None:
     install_test_db()
@@ -1999,6 +4654,17 @@ async def main() -> None:
     await run_widget_lifecycle()
     await run_content_orchestration()
     await run_tailor_button()
+    await run_widget_overflow()
+    await run_lever_form()
+    await run_workday_skills_variants()
+    await run_workday_dates_hardening()
+    await run_workday_skills_hardening()
+    await run_workday_my_experience_sections()
+    await run_workday_my_info_and_current_work()
+    await run_workday_skills_bugfixes()
+    await run_stop_filling()
+    await run_replace_resume_and_texts()
+    await run_auto_next_page()
     if "--integration" in sys.argv:
         await run_real_extension_worlds()
         await run_integration()

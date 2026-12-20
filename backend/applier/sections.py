@@ -15,10 +15,10 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Tuple
 
-from backend.applier.profile import ApplicantProfile, Education, Experience
+from backend.applier.profile import ApplicantProfile, Education, Experience, Language
 
 # How many entries of each kind the profile can fill.
-KINDS = ("experience", "education", "website")
+KINDS = ("experience", "education", "language", "website")
 
 
 def _norm(text: str) -> str:
@@ -41,15 +41,37 @@ def _has_word(text: str, *words: str) -> bool:
     )
 
 
+_MONTH_NAMES = {
+    "jan": "01", "january": "01",
+    "feb": "02", "february": "02",
+    "mar": "03", "march": "03",
+    "apr": "04", "april": "04",
+    "may": "05",
+    "jun": "06", "june": "06",
+    "jul": "07", "july": "07",
+    "aug": "08", "august": "08",
+    "sep": "09", "sept": "09", "september": "09",
+    "oct": "10", "october": "10",
+    "nov": "11", "november": "11",
+    "dec": "12", "december": "12",
+}
+
+
 def _split_month_year(value: str) -> Tuple[str, str]:
-    """'01/2025' -> ('01', '2025'); 'Present' -> ('', '')."""
+    """'01/2025' / 'Jan 2025' / '2025-01-15' -> ('01', '2025'); 'Present' -> ('', '')."""
     raw = (value or "").strip()
     m = re.match(r"^(\d{1,2})\s*[/-]\s*(\d{4})$", raw)
     if m:
         return m.group(1).zfill(2), m.group(2)
-    m = re.match(r"^(\d{4})\s*[/-]\s*(\d{1,2})$", raw)
+    m = re.match(r"^(\d{4})\s*[/-]\s*(\d{1,2})(?:\s*[/-]\s*\d{1,2})?$", raw)
     if m:
         return m.group(2).zfill(2), m.group(1)
+    m = re.match(r"^(\d{1,2})\s*[/-]\s*\d{1,2}\s*[/-]\s*(\d{4})$", raw)
+    if m:
+        return m.group(1).zfill(2), m.group(2)
+    m = re.match(r"^([a-zA-Z]+)\.?\s+(\d{4})$", raw)
+    if m and m.group(1).lower() in _MONTH_NAMES:
+        return _MONTH_NAMES[m.group(1).lower()], m.group(2)
     m = re.search(r"\b(\d{4})\b", raw)
     if m:
         return "", m.group(1)
@@ -66,6 +88,7 @@ def needed_counts(profile: ApplicantProfile) -> dict:
     return {
         "experience": len([e for e in profile.experience if e.title or e.company]),
         "education": len([e for e in profile.education if e.school or e.degree]),
+        "language": len([l for l in profile.languages if l.language]),
         "website": len(websites),
     }
 
@@ -90,7 +113,7 @@ def _experience_value(exp: Experience, label: str) -> str:
     # Spellings seen across tenants for the "this is my current job" checkbox.
     # Deliberately does not include "current employer" — that labels the
     # company name box on some tenants, and answering it "Yes" loses the name.
-    if any(x in n for x in ("currently work", "currently working", "work here",
+    if any(x in n for x in ("currently work", "currently working", "work here", "currentlyworkhere",
                             "current position", "present position", "still work")):
         return "Yes" if _is_current(exp) else "No"
     # Description is checked before title: Workday labels the free-text box
@@ -140,10 +163,12 @@ def _website_value(profile: ApplicantProfile, label: str, index: int) -> str:
 def _education_value(edu: Education, label: str, gpa: str) -> str:
     n = _norm(label)
     from_ctx = _has_word(n, "from", "start") or "first year" in n
-    to_ctx = _has_word(n, "to", "end") or "last year" in n or "graduat" in n
+    to_ctx = _has_word(n, "to", "end") or "last year" in n or "graduat" in n or "expected" in n
 
-    if "year" in n and not any(x in n for x in ("field", "study")):
-        return edu.end_year if to_ctx else (edu.start_year if from_ctx else edu.end_year)
+    if ("month" in n or "year" in n) and not any(x in n for x in ("field", "study")):
+        source = edu.end_year if to_ctx else (edu.start_year if from_ctx else edu.end_year)
+        month, year = _split_month_year(source)
+        return month if "month" in n else (year or source)
     if any(x in n for x in ("school", "university", "college", "institution")):
         return edu.school
     if any(x in n for x in ("field of study", "major", "discipline", "specialization", "specialisation")):
@@ -156,6 +181,23 @@ def _education_value(edu: Education, label: str, gpa: str) -> str:
         return edu.start_year
     if to_ctx:
         return edu.end_year
+    return ""
+
+
+def _language_value(lang: Language, label: str) -> str:
+    n = _norm(label)
+    if any(x in n for x in ("fluent", "i am fluent", "native speaker")):
+        return "Yes" if lang.fluent else "No"
+    if _has_word(n, "reading", "read"):
+        return lang.reading or lang.overall
+    if _has_word(n, "speaking", "speak", "oral"):
+        return lang.speaking or lang.overall
+    if _has_word(n, "writing", "write"):
+        return lang.writing or lang.overall
+    if any(x in n for x in ("comprehension", "listening", "overall", "proficiency", "level")):
+        return lang.overall or lang.speaking
+    if "language" in n:
+        return lang.language
     return ""
 
 
@@ -183,13 +225,19 @@ def section_value(
         gpa = str(answers.get("gpa") or answers.get("cgpa") or "")
         return _education_value(usable[index - 1], label, gpa)
 
+    if kind == "language":
+        usable = [l for l in profile.languages if l.language]
+        if index > len(usable):
+            return ""
+        return _language_value(usable[index - 1], label)
+
     if kind == "website":
         return _website_value(profile, label, index)
 
     return ""
 
 
-def skill_list(profile: ApplicantProfile, limit: int = 10) -> List[str]:
+def skill_list(profile: ApplicantProfile, limit: int = 60) -> List[str]:
     """
     Individual skills for a multi-select widget.
 

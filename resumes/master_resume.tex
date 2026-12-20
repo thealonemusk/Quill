@@ -95,10 +95,16 @@
 
 \vspace{-7pt}
 
-% ---------- Summary ----------
-\section{Summary}
-\small
-Backend engineer with production ownership of device-to-cloud payment infrastructure at Paytm: a 6M-device fleet serving 600 TPS of live transactions, including bill payments. Ships Java backend services, zero-downtime migrations, CI/CD and OTA releases, and production LLM-agent tooling; builds LLM inference and agent-evaluation infrastructure (vLLM, goodput benchmarking, agent reliability evals).
+% ---------- Education ----------
+\section{Education}
+\begin{itemize}[label={},leftmargin=0pt]
+  \resumeSubheading
+    {National Institute of Technology, Jalandhar}{Nov 2021 -- Jul 2025}
+    {B.Tech in Computer Science and Engineering, CGPA: 7.79/10}{Jalandhar, India}
+  \begin{itemize}
+    \resumeItem{Codeforces Expert (peak 1676; ranked 109/40,000+ in Educational Round 186); 1200+ problems solved.}
+  \end{itemize}
+\end{itemize}
 
 % ---------- Experience ----------
 \section{Experience}
@@ -106,18 +112,18 @@ Backend engineer with production ownership of device-to-cloud payment infrastruc
 
   \resumeSubheading
     {Paytm}{Jan 2025 -- Present}
-    {Software Engineer}{Noida, India}
+    {Software Engineer, Device-to-Cloud Payments (6M-device fleet)}{Noida, India}
 
   \begin{itemize}
-    \resumeItem{Led zero-downtime migration of 5M deployed devices to new backend hosts/endpoints, staging rollout by hardware family to protect live transaction traffic (600 TPS), including bill payments.}
+    \resumeItem{Migrated 5M deployed devices to new backend endpoints with zero downtime under live 600 TPS payment traffic, staging the rollout by hardware family.}
 
-    \resumeItem{Owned Indonesia IoT launch end-to-end across 100K devices: moved connectivity to TLS over HTTPS/MQTTS and validated certificates; sole production owner of its Spring Boot services (Kafka, MySQL, Redis) on AWS IoT Core and EKS.}
+    \resumeItem{Sole production owner of Spring Boot services (Kafka, MySQL, Redis; AWS IoT Core, EKS) for the Indonesia IoT launch across 100K devices; moved connectivity to TLS (HTTPS/MQTTS) and validated certificates.}
+
+    \resumeItem{Fixed a memory leak and use-after-free in the messaging client; reduced 3--8s HTTP download latency on Soundbox devices under concurrent downloads.}
 
     \resumeItem{Owned CI/CD and OTA releases for 18 device types (Jenkins, delta updates, canary rollouts); fixed a delta-update failure blocking production distribution.}
 
-    \resumeItem{Fixed a messaging-client memory leak and use-after-free; reduced 3--8s HTTP download latency on Soundbox devices under concurrent downloads.}
-
-    \resumeItem{Built a Python + Slack orchestration system routing tickets to autonomous Claude Code agents with MCP tool calling; shipped 45 production changes via automated PR workflows.}
+    \resumeItem{Built a Python and Slack system routing tickets to autonomous Claude Code agents with MCP tool calling; shipped 45 production changes through automated PRs.}
   \end{itemize}
 
   \resumeSubheading
@@ -125,7 +131,7 @@ Backend engineer with production ownership of device-to-cloud payment infrastruc
     {Software Developer Intern}{Remote}
 
   \begin{itemize}
-    \resumeItem{Built backend services on AWS Lambda, Cognito and S3; improved API response times by 40\% through asynchronous processing and caching.}
+    \resumeItem{Improved API response times by 40\% with asynchronous processing and caching on AWS Lambda, Cognito and S3.}
   \end{itemize}
 
 \end{itemize}
@@ -135,15 +141,25 @@ Backend engineer with production ownership of device-to-cloud payment infrastruc
 \resumeSubHeadingListStart
 
   \resumeProjectHeading
-    {\textbf{InferStack} $-$ LLM Inference Serving \& Capacity Benchmarking}
-    {\textit{Python, vLLM, FastAPI, Prometheus, Grafana, Docker}}
+    {\textbf{\href{https://github.com/thealonemusk/OktaDB}{\underline{OktaDB}}} $-$ Embedded Storage Engine}
+    {\textit{C}}
 
   \resumeItemListStart
-    \resumeItem{Built an open-loop Poisson load harness measuring SLO-bound goodput; sustained 16.5 req/s on one T4 GPU within 1s TTFT / 50ms TPOT SLOs (peak goodput 13.5 req/s).}
+    \resumeItem{Built a persistent key-value store from scratch with a custom 4KB paged binary format and file-backed pager, using no external libraries.}
 
-    \resumeItem{Validated vLLM continuous batching at 7.3x speedup (91\% of theoretical ceiling); OpenAI-compatible FastAPI gateway adds only \textasciitilde7ms to TTFT.}
+    \resumeItem{Implemented B+Tree indexing with $O(\log n)$ lookups, write-ahead logging for crash recovery, page compaction and correctness tests.}
+  \resumeItemListEnd
 
-    \resumeItem{Instrumented batch size, queue depth and KV-cache utilization; traced a median TTFT jump from 120ms to 5.1s to compute saturation rather than queueing.}
+  \resumeProjectHeading
+    {\textbf{InferStack} $-$ LLM Inference Serving and Benchmarking}
+    {\textit{Python, vLLM, FastAPI, Prometheus}}
+
+  \resumeItemListStart
+    \resumeItem{Built an open-loop Poisson load harness; measured peak goodput of 13.5 req/s on one T4 GPU under 1s TTFT / 50ms TPOT SLOs.}
+
+    \resumeItem{Validated 7.3x speedup from vLLM continuous batching (91\% of theoretical ceiling); FastAPI gateway adds only \textasciitilde7ms to TTFT.}
+
+    \resumeItem{Traced a median TTFT jump from 120ms to 5.1s to compute saturation rather than queueing, using batch size, queue depth and KV-cache metrics.}
   \resumeItemListEnd
 
   \resumeProjectHeading
@@ -151,19 +167,9 @@ Backend engineer with production ownership of device-to-cloud payment infrastruc
     {\textit{Python, pytest}}
 
   \resumeItemListStart
-    \resumeItem{Built a deterministic harness running 30 sequential coding tickets against an evolving codebase, with 14 hidden invariants detecting regressions and state drift.}
+    \resumeItem{Built a deterministic harness running 30 sequential tickets against an evolving codebase, with 14 hidden invariants to detect regressions and state drift.}
 
     \resumeItem{Measured retrieval recall degradation from 90\% to 25\% in a 2x2 ablation against a sliding-window baseline.}
-  \resumeItemListEnd
-
-  \resumeProjectHeading
-    {\textbf{\href{https://github.com/thealonemusk/OktaDB}{\underline{OktaDB}}} $-$ Embedded Storage Engine}
-    {\textit{C, B+Tree, WAL, File Systems}}
-
-  \resumeItemListStart
-    \resumeItem{Built a persistent C key-value storage engine from scratch with a custom 4KB paged binary format and file-backed pager, using no external libraries.}
-
-    \resumeItem{Implemented a B+Tree with $O(\log n)$ lookups and write-ahead logging for crash recovery, with page compaction and correctness tests.}
   \resumeItemListEnd
 
 \resumeSubHeadingListEnd
@@ -171,24 +177,10 @@ Backend engineer with production ownership of device-to-cloud payment infrastruc
 % ---------- Skills ----------
 \section{Technical Skills}
 \small
-\textbf{Languages:} Java, Python, C, C++, SQL, TypeScript \\
+\textbf{Languages:} C++, Java, Python, C, SQL, TypeScript \\
 \textbf{Backend:} Spring Boot, FastAPI, Kafka, Microservices, REST APIs, MQTT/MQTTS, TLS \\
-\textbf{AI/LLM:} vLLM, LLM Serving, Agent Orchestration, Agent Evaluation, Claude Code, MCP \\
-\textbf{Cloud \& DevOps:} AWS (EKS, IoT Core, Lambda, S3), Docker, Kubernetes, Jenkins, Prometheus, Grafana \\
-\textbf{Databases:} MySQL, PostgreSQL, Redis, MongoDB
-
-% ---------- Education ----------
-\section{Education}
-\begin{itemize}[label={},leftmargin=0pt]
-  \resumeSubheading
-    {National Institute of Technology, Jalandhar}{Nov 2021 -- Jul 2025}
-    {B.Tech in Computer Science and Engineering, CGPA: 7.79/10}{Jalandhar, India}
-\end{itemize}
-
-% ---------- Achievements ----------
-\section{Achievements \& Competitive Programming}
-\begin{itemize}[leftmargin=14pt,itemsep=0.5pt,topsep=1pt]
-    \resumeItem{Codeforces Expert (peak 1676; ranked 109/40,000+ in Educational Round 186); 1200+ problems solved; LeetCode rating 1669.}
-\end{itemize}
+\textbf{Cloud and DevOps:} AWS (EKS, IoT Core, Lambda, S3), Docker, Kubernetes, Jenkins, Prometheus, Grafana \\
+\textbf{Databases:} MySQL, PostgreSQL, Redis, MongoDB \\
+\textbf{AI/LLM:} vLLM, Agent Orchestration, Agent Evaluation, Claude Code, MCP
 
 \end{document}

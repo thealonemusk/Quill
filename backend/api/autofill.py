@@ -34,6 +34,7 @@ from backend.applier.fields import (
     pick_option,
     pick_option_for_key,
     resolve_value,
+    value_for_key,
 )
 from backend.applier.profile import ApplicantProfile, load_profile
 from backend.config import settings
@@ -104,6 +105,7 @@ class Fill(BaseModel):
     confidence: str = "high"       # high | low
     reason: str = ""
     values: List[str] = Field(default_factory=list)   # multiselect: pick each
+    pick_first: bool = False       # choose the first real option (e.g. "How Did You Hear About Us?")
 
 
 class ResolveResponse(BaseModel):
@@ -176,7 +178,7 @@ def _phone_value(profile: ApplicantProfile, field: ScrapedField, desired: str) -
         return desired or "Mobile"
     if "country" in blob or "dialing" in blob or "isd" in blob:
         return profile.phone_country_code or profile.phone_country
-    if "extension" in blob or blob.strip().endswith(" ext"):
+    if "extension" in blob or re.search(r"\bext\.?\b", blob):
         return ""
     if desired and desired not in {profile.phone, profile.phone_e164()}:
         return desired
@@ -198,6 +200,18 @@ def _is_resume_input(field: ScrapedField) -> bool:
 
 SKILL_LABELS = ("skill", "skills", "key skills", "technical skills", "competenc")
 
+# Standard structural `name` attributes on Lever (and similar forms) used only
+# when a field's visible label produced no match.
+STRUCTURAL_NAME_KEYS = {
+    "org": "current_company",
+    "urls[linkedin]": "linkedin",
+    "urls[github]": "github",
+    "urls[portfolio]": "portfolio",
+    "urls[other]": "portfolio",
+    "comments": "cover_letter",
+    "additionalinformation": "cover_letter",
+}
+
 
 def _is_skill_multiselect(field: ScrapedField, label: str) -> bool:
     """A skills picker takes many taxonomy entries, not one comma-joined string."""
@@ -206,10 +220,12 @@ def _is_skill_multiselect(field: ScrapedField, label: str) -> bool:
         return False
     # A plain text box is happy with the whole skills line; only a picker needs
     # the values fed in one at a time.
+    auto = field.automation.lower()
     return (
         field.role == "combobox"
         or field.tag not in {"input", "textarea"}
-        or "multiselect" in field.automation.lower()
+        or "multiselect" in auto
+        or "searchbox" in auto
     )
 
 
@@ -229,8 +245,25 @@ def _option_candidates(key: str, desired: str) -> List[str]:
     return out
 
 
-def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str) -> Fill:
+def _section_option_key(kind: str, label: str) -> str:
+    """Map repeating-section dropdowns to their OPTION_FALLBACKS bucket."""
+    low = (label or "").lower()
+    if kind == "education":
+        if "degree" in low or "qualification" in low:
+            return "degree"
+        if any(x in low for x in ("field of study", "major", "discipline", "speciali")):
+            return "major"
+    if kind == "language":
+        if any(x in low for x in ("reading", "speaking", "writing", "comprehension",
+                                  "listening", "overall", "proficiency", "level")):
+            return "language_proficiency"
+    return ""
+
+
+def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str,
+          option_key: str = "") -> Fill:
     """Turn a resolved value into the action this particular widget needs."""
+    opt_key = option_key or key
     if ftype == "checkbox":
         if field.checked:
             return Fill(**base, action="skip", reason="already checked")
@@ -239,7 +272,7 @@ def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str) -
         return Fill(**base, action="checkbox", value="Yes", key=key)
 
     if field.tag == "select" or field.options:
-        choice = pick_option_for_key(field.options, desired, key)
+        choice = pick_option_for_key(field.options, desired, opt_key)
         if not choice:
             return Fill(**base, action="skip", value=desired, options=field.options,
                         confidence="low", reason="no matching option")
@@ -247,9 +280,26 @@ def _emit(field: ScrapedField, base: dict, desired: str, key: str, ftype: str) -
 
     if field.role == "combobox" or field.tag not in {"input", "textarea"}:
         return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
-                    values=_option_candidates(key, desired))
+                    values=_option_candidates(opt_key, desired))
 
     return Fill(**base, action="text", value=desired, key=key)
+
+
+def _skill_already_present(skill: str, existing: set[str]) -> bool:
+    """Match exact skill or Workday's parenthetical form, e.g. 'C (Programming Language)' / '... (SQL)'."""
+    s = skill.strip().lower()
+    if not s:
+        return False
+    if s in existing:
+        return True
+    for item in existing:
+        base = re.sub(r"\s*\([^)]*\)", "", item).strip()
+        if base == s:
+            return True
+        for paren in re.findall(r"\(([^)]+)\)", item):
+            if paren.strip() == s:
+                return True
+    return False
 
 
 def _resolve_one(
@@ -271,30 +321,67 @@ def _resolve_one(
             return Fill(**base, action="skip", reason="not a resume input")
         return Fill(**base, action="file", key="resume", reason="resume")
 
+    # A skills picker may already hold 1-2 resume-parsed chips; keep adding the
+    # remaining profile skills rather than skipping the whole picker as filled.
+    if _is_skill_multiselect(field, label):
+        skills = skill_list(profile)
+        if skills:
+            existing = {s.strip().lower() for s in re.split(r"[,;\n]+", field.value or "") if s.strip()}
+            remaining = skills if overwrite else [s for s in skills if not _skill_already_present(s, existing)]
+            if not remaining:
+                return Fill(**base, action="skip", reason="already filled")
+            return Fill(**base, action="multiselect", value=remaining[0], values=remaining,
+                        key="skills", confidence="low")
+
+    # Text inputs and textareas are always replaced with the profile's current
+    # values (e.g. overwriting stale text from "Use My Last Application"),
+    # while dropdowns/selects stay untouched unless overwrite=True.
+    is_textual = (
+        field.tag in {"input", "textarea"}
+        and ftype not in {"checkbox", "radio", "file", "select-one"}
+        and field.role != "combobox"
+        and not field.options
+    )
     already_set = bool((field.value or "").strip())
-    if already_set and not overwrite and ftype != "checkbox":
+    if already_set and not overwrite and ftype != "checkbox" and not is_textual:
         return Fill(**base, action="skip", reason="already filled")
 
     # A field inside a repeating block answers for *that* entry — "Company" in
     # work-experience 2 is the second employer, not the current one.
     if field.section_kind in KINDS:
-        desired = section_value(profile, field.section_kind, field.section_index or 1, label)
-        key = f"{field.section_kind}[{field.section_index or 1}]"
-        if not desired:
+        idx_num = field.section_index or 1
+        desired = section_value(profile, field.section_kind, idx_num, label)
+        key = f"{field.section_kind}[{idx_num}]"
+        if desired:
+            return _emit(field, base, desired, key, ftype,
+                         option_key=_section_option_key(field.section_kind, label))
+        # On entry 1 of a flat form (e.g. standalone "Location" / "Company"),
+        # fall through to the flat resolver if the section entry has no value;
+        # date/current-job fields stay skipped so an active job's "To" stays blank.
+        is_date_or_current = any(
+            w in label.lower() for w in ("from", "to", "start", "end", "month", "year", "currently", "work here")
+        )
+        if idx_num > 1 or is_date_or_current or ftype == "checkbox":
             return Fill(**base, action="skip", key=key, reason="no value for this entry")
-        return _emit(field, base, desired, key, ftype)
-
-    # A skills picker takes many values, not one string.
-    if _is_skill_multiselect(field, label):
-        skills = skill_list(profile)
-        if skills:
-            return Fill(**base, action="multiselect", value=skills[0], values=skills,
-                        key="skills", confidence="low")
 
     desired = resolve_value(profile, label, job_title, company)
     key = match_field_key(label) or ""
 
-    if ftype in {"tel", "phone"} or "phone" in f"{label} {field.name}".lower():
+    if not desired and field.name:
+        name_key = STRUCTURAL_NAME_KEYS.get(field.name.strip().lower(), "")
+        if name_key:
+            desired = value_for_key(profile, name_key, job_title, company)
+            key = name_key
+
+    is_phone_field = (
+        ftype not in {"checkbox", "radio"}
+        and (
+            ftype in {"tel", "phone"}
+            or key in {"phone", "phone_device_type", "phone_country"}
+            or (not label.strip() and "phone" in (field.name or "").lower())
+        )
+    )
+    if is_phone_field:
         desired = _phone_value(profile, field, desired)
         key = key or "phone"
 
@@ -317,16 +404,31 @@ def _resolve_one(
         return Fill(**base, action="skip", reason="no match")
 
     if field.tag == "select" or field.options:
-        choice = pick_option_for_key(field.options, desired, key)
+        if key == "how_heard":
+            choice = next(
+                (o for o in field.options
+                 if (o or "").strip().lower() not in {"", "-", "--", "select", "select one",
+                                                      "select...", "select an option", "please select",
+                                                      "choose", "choose one"}),
+                None,
+            )
+        else:
+            choice = pick_option_for_key(field.options, desired, key)
         if not choice:
             return Fill(**base, action="skip", value=desired, options=field.options,
                         confidence="low", reason="no matching option")
         return Fill(**base, action="select", value=choice, options=field.options,
                     key=key, confidence="high")
 
-    if field.role == "combobox" or field.tag not in {"input", "textarea"}:
+    is_search_prompt = (
+        field.role == "combobox"
+        or field.tag not in {"input", "textarea"}
+        or (field.automation or "").lower() in {"searchbox", "sourceprompt"}
+        or (key == "how_heard" and "search" in (field.placeholder or "").lower())
+    )
+    if is_search_prompt:
         return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
-                    values=_option_candidates(key, desired))
+                    values=_option_candidates(key, desired), pick_first=(key == "how_heard"))
 
     if ftype in TEXTUAL_TYPES or field.tag in {"input", "textarea"}:
         return Fill(**base, action="text", value=desired, key=key,
