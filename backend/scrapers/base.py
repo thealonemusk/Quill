@@ -3,9 +3,7 @@ Base scraper utilities — shared helpers for all platform scrapers.
 """
 import hashlib
 from pathlib import Path
-from typing import Optional
 from loguru import logger
-from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
 PROFILE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "chrome_profile"
 

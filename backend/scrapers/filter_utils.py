@@ -596,6 +596,21 @@ def is_location_allowed(job_data: dict, region: str = "india") -> Tuple[bool, st
     return _india_location_allowed(job_data)
 
 
+def _india_jd_verdict(jd: str, location: str, title: str) -> Tuple[Optional[bool], str]:
+    cue_india, cue_abroad = _jd_cued_places(jd)
+    if cue_india:
+        return True, "India location (from JD)"
+    if cue_abroad:
+        return False, f"Non-India location (from JD): '{location or title}'"
+    jd_city = _india_in(jd, tuple(m for m in INDIA_MARKERS if m not in JD_GENERIC_INDIA))
+    jd_abroad = _abroad_in(jd)
+    if jd_city and not jd_abroad:
+        return True, "India location (from JD)"
+    if jd_abroad and not jd_city:
+        return False, f"Non-India location: '{location or title}'"
+    return None, ""
+
+
 def _india_location_allowed(job_data: dict) -> Tuple[bool, str]:
     location = (job_data.get("location") or "").strip()
     title = job_data.get("title") or ""
@@ -625,17 +640,9 @@ def _india_location_allowed(job_data: dict) -> Tuple[bool, str]:
     # Location empty or uninformative ("Remote", "Multiple locations"): only
     # now does the JD get a say, and only through India-specific phrasing — a
     # location cue ("based in Pune"), or an Indian city with no foreign one.
-    cue_india, cue_abroad = _jd_cued_places(jd)
-    if cue_india:
-        return True, "India location (from JD)"
-    if cue_abroad:
-        return False, f"Non-India location (from JD): '{location or title}'"
-    jd_city = _india_in(jd, tuple(m for m in INDIA_MARKERS if m not in JD_GENERIC_INDIA))
-    jd_abroad = _abroad_in(jd)
-    if jd_city and not jd_abroad:
-        return True, "India location (from JD)"
-    if jd_abroad and not jd_city:
-        return False, f"Non-India location: '{location or title}'"
+    verdict, reason = _india_jd_verdict(jd, location, title)
+    if verdict is not None:
+        return verdict, reason
     if platform in INDIA_PLATFORMS:
         return True, "India job board"
     loc = location.lower()

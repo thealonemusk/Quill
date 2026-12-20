@@ -153,6 +153,30 @@ async def offsite_page(page: Page) -> Page:
     return best
 
 
+async def _try_offsite_selector(page: Page, sel: str, context) -> Optional[Page]:
+    loc = page.locator(sel)
+    if not await loc.count() or not await loc.first.is_visible():
+        return None
+    text = ((await loc.first.inner_text()) or "").lower()
+    label = (await loc.first.get_attribute("aria-label") or "").lower()
+    if "easy apply" in text or "easy apply" in label:
+        return None
+    existing = list(context.pages)
+    await loc.first.click(timeout=4000)
+    opened = await page_opened_since(context, existing)
+    if opened:
+        logger.info(f"LinkedIn opened company tab: {opened.url}")
+        return opened
+    await wait_settled(page, 1500)
+    if "linkedin.com" not in (page.url or "").lower():
+        return page
+    adopted = await offsite_page(page)
+    if adopted != page:
+        logger.info(f"LinkedIn company tab already open: {adopted.url}")
+        return adopted
+    return page
+
+
 async def _click_offsite_apply(page: Page) -> Optional[Page]:
     context = page.context
     selectors = (
@@ -168,28 +192,10 @@ async def _click_offsite_apply(page: Page) -> Optional[Page]:
         'button:has-text("Apply")',
     )
     for sel in selectors:
-        loc = page.locator(sel)
         try:
-            if not await loc.count() or not await loc.first.is_visible():
-                continue
-            text = ((await loc.first.inner_text()) or "").lower()
-            label = (await loc.first.get_attribute("aria-label") or "").lower()
-            if "easy apply" in text or "easy apply" in label:
-                continue
-            existing = list(context.pages)
-            await loc.first.click(timeout=4000)
-            opened = await page_opened_since(context, existing)
-            if opened:
-                logger.info(f"LinkedIn opened company tab: {opened.url}")
-                return opened
-            await wait_settled(page, 1500)
-            if "linkedin.com" not in (page.url or "").lower():
-                return page
-            adopted = await offsite_page(page)
-            if adopted != page:
-                logger.info(f"LinkedIn company tab already open: {adopted.url}")
-                return adopted
-            return page
+            result = await _try_offsite_selector(page, sel, context)
+            if result is not None:
+                return result
         except Exception:
             continue
     existing = list(context.pages)
@@ -205,6 +211,40 @@ async def _click_offsite_apply(page: Page) -> Optional[Page]:
     return await offsite_page(page)
 
 
+async def _follow_signup_redirect(page: Page) -> None:
+    parsed = urlparse(page.url)
+    qs = unquote(parsed.query)
+    redirect = ""
+    for part in qs.split("&"):
+        if part.startswith("session_redirect="):
+            redirect = unquote(part.split("=", 1)[1])
+            break
+    sign_in = page.get_by_role("link", name="Sign in", exact=False)
+    try:
+        if await sign_in.count() and await sign_in.first.is_visible():
+            await sign_in.first.click()
+            await wait_settled(page, 1500)
+    except Exception:
+        pass
+    await linkedin_login_if_needed(page)
+    if redirect and "linkedin.com" in redirect:
+        try:
+            await page.goto(redirect, wait_until="domcontentloaded", timeout=45000)
+            await wait_settled(page)
+        except Exception:
+            pass
+
+
+async def _goto_offsite(page: Page, jd_text: str) -> bool:
+    offsite = await _extract_offsite_url(page, jd_text)
+    if not offsite or detect_ats(offsite) == "unknown":
+        return False
+    logger.info(f"LinkedIn offsite apply URL: {offsite}")
+    await page.goto(offsite, wait_until="domcontentloaded", timeout=45000)
+    await wait_settled(page)
+    return True
+
+
 async def open_from_linkedin(page: Page, jd_text: str = "") -> Page:
     """If this is a LinkedIn posting, log in and jump to the company ATS page when possible."""
     if "linkedin.com" not in (page.url or "").lower():
@@ -213,36 +253,12 @@ async def open_from_linkedin(page: Page, jd_text: str = "") -> Page:
 
     url = (page.url or "").lower()
     if "signup" in url or "cold-join" in url:
-        parsed = urlparse(page.url)
-        qs = unquote(parsed.query)
-        redirect = ""
-        for part in qs.split("&"):
-            if part.startswith("session_redirect="):
-                redirect = unquote(part.split("=", 1)[1])
-                break
-        sign_in = page.get_by_role("link", name="Sign in", exact=False)
-        try:
-            if await sign_in.count() and await sign_in.first.is_visible():
-                await sign_in.first.click()
-                await wait_settled(page, 1500)
-        except Exception:
-            pass
-        await linkedin_login_if_needed(page)
-        if redirect and "linkedin.com" in redirect:
-            try:
-                await page.goto(redirect, wait_until="domcontentloaded", timeout=45000)
-                await wait_settled(page)
-            except Exception:
-                pass
+        await _follow_signup_redirect(page)
 
     await linkedin_login_if_needed(page)
     await dismiss_overlays(page)
 
-    offsite = await _extract_offsite_url(page, jd_text)
-    if offsite and detect_ats(offsite) != "unknown":
-        logger.info(f"LinkedIn offsite apply URL: {offsite}")
-        await page.goto(offsite, wait_until="domcontentloaded", timeout=45000)
-        await wait_settled(page)
+    if await _goto_offsite(page, jd_text):
         return page
 
     next_page = await _click_offsite_apply(page)
@@ -250,10 +266,7 @@ async def open_from_linkedin(page: Page, jd_text: str = "") -> Page:
     await dismiss_overlays(next_page)
     if detect_ats(next_page.url) != "unknown":
         return next_page
-    offsite = await _extract_offsite_url(next_page, jd_text)
-    if offsite and detect_ats(offsite) != "unknown":
-        await next_page.goto(offsite, wait_until="domcontentloaded", timeout=45000)
-        await wait_settled(next_page)
+    if await _goto_offsite(next_page, jd_text):
         return next_page
     return await offsite_page(next_page)
 
@@ -270,26 +283,9 @@ async def _is_easy_apply(page: Page) -> bool:
         return False
 
 
-async def apply_linkedin_easy(
-    page: Page,
-    profile,
-    resume,
-    job_title: str,
-    company: str,
-    auto_submit: bool,
-    job_id: str,
-) -> dict:
-    from backend.applier.filler import (
-        fill_form,
-        finish_application,
-        screenshot_failure,
-        unfilled_required,
-        upload_resume,
-        wait_settled,
-    )
-    from pathlib import Path
+async def _open_easy_apply_modal(page: Page, job_id: str, log_dir) -> Optional[dict]:
+    from backend.applier.filler import screenshot_failure, wait_settled
 
-    log_dir = Path(__file__).resolve().parent.parent.parent / "data" / "apply_logs"
     btn = page.locator("button.jobs-apply-button, button:has-text('Easy Apply')").first
     try:
         await btn.click(timeout=4000)
@@ -301,12 +297,31 @@ async def apply_linkedin_easy(
             "ats": "linkedin",
         }
     await wait_settled(page, 1200)
-    info = {"filled": 0, "unknown_required": [], "resume_uploaded": False}
-    if await upload_resume(page, resume, page=page):
-        info["resume_uploaded"] = True
-    extra = await fill_form(page, profile, job_title, company)
-    info["filled"] += extra.get("filled", 0)
-    info["unknown_required"] = extra.get("unknown_required") or []
+    return None
+
+
+async def _click_easy_next(nxt, cont, review) -> bool:
+    for loc in (nxt, cont, review):
+        try:
+            if await loc.count() and await loc.first.is_visible():
+                await loc.first.click(timeout=3000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _advance_easy_apply(
+    page: Page, profile, resume, job_title: str, company: str,
+    info: dict, auto_submit: bool, job_id: str, log_dir,
+) -> Optional[dict]:
+    from backend.applier.filler import (
+        fill_form,
+        finish_application,
+        unfilled_required,
+        upload_resume,
+        wait_settled,
+    )
 
     for _ in range(8):
         leftover = await unfilled_required(page)
@@ -321,20 +336,46 @@ async def apply_linkedin_easy(
                 )
         except Exception:
             pass
-        moved = False
-        for loc in (nxt, cont, review):
-            try:
-                if await loc.count() and await loc.first.is_visible():
-                    await loc.first.click(timeout=3000)
-                    moved = True
-                    break
-            except Exception:
-                continue
-        if not moved:
+        if not await _click_easy_next(nxt, cont, review):
             break
         await wait_settled(page, 900)
         extra = await fill_form(page, profile, job_title, company)
         info["filled"] += extra.get("filled", 0)
         if await upload_resume(page, resume, page=page):
             info["resume_uploaded"] = True
+    return None
+
+
+async def apply_linkedin_easy(
+    page: Page,
+    profile,
+    resume,
+    job_title: str,
+    company: str,
+    auto_submit: bool,
+    job_id: str,
+) -> dict:
+    from backend.applier.filler import (
+        fill_form,
+        finish_application,
+        upload_resume,
+    )
+    from pathlib import Path
+
+    log_dir = Path(__file__).resolve().parent.parent.parent / "data" / "apply_logs"
+    failed = await _open_easy_apply_modal(page, job_id, log_dir)
+    if failed:
+        return failed
+    info = {"filled": 0, "unknown_required": [], "resume_uploaded": False}
+    if await upload_resume(page, resume, page=page):
+        info["resume_uploaded"] = True
+    extra = await fill_form(page, profile, job_title, company)
+    info["filled"] += extra.get("filled", 0)
+    info["unknown_required"] = extra.get("unknown_required") or []
+
+    finished = await _advance_easy_apply(
+        page, profile, resume, job_title, company, info, auto_submit, job_id, log_dir,
+    )
+    if finished is not None:
+        return finished
     return await finish_application(page, page, profile, auto_submit, job_id, info, log_dir)

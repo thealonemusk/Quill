@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from backend.autopilot.select import Tier, company_tier
 from backend.scrapers.filter_utils import parse_experience_years, ENTRY_TITLE_SIGNALS
@@ -34,6 +34,79 @@ def _title_matches_role(title: str, roles: List[str]) -> Tuple[bool, bool]:
     return False, False
 
 
+def _score_platform(platform: str, jd_text: str) -> Tuple[float, Optional[str]]:
+    if platform == "company_careers":
+        if len(jd_text) >= 200:
+            return 14.0, "Direct career site (with JD)"
+        return 4.0, "Direct career site"
+    if platform == "linkedin":
+        return 8.0, "LinkedIn listing"
+    if platform == "naukri":
+        return 10.0, "Naukri (0-2 yr filter)"
+    return 0.0, None
+
+
+def _score_role_and_entry(title: str, title_lower: str, target_roles: List[str]) -> Tuple[float, List[str]]:
+    delta = 0.0
+    reasons: List[str] = []
+    exact, partial = _title_matches_role(title, target_roles)
+    if exact:
+        delta += 20
+        reasons.append("Strong role match")
+    elif partial:
+        delta += 12
+        reasons.append("Partial role match")
+    if any(sig in title_lower for sig in ENTRY_TITLE_SIGNALS):
+        delta += 14
+        reasons.append("Entry-level signals")
+    return delta, reasons
+
+
+def _score_location(
+    location: str, title_lower: str, jd_lower: str, preferred_locations: List[str]
+) -> Tuple[float, Optional[str]]:
+    for loc in preferred_locations:
+        ll = loc.lower().strip()
+        if ll and (ll in location or ll in jd_lower):
+            return 10.0, f"Location: {loc}"
+    if ("remote" in location or "remote" in title_lower) and any(
+        m in location
+        for m in ("india", "bengaluru", "bangalore", "hyderabad", "pune", "noida", "gurgaon", "gurugram")
+    ):
+        return 8.0, "Remote-friendly"
+    return 0.0, None
+
+
+def _score_tier(job_data: dict) -> Tuple[Tier, float, Optional[str]]:
+    tier = company_tier(job_data.get("company", ""))
+    if tier >= Tier.ELITE:
+        return tier, 14.0, f"{tier.name.capitalize()} company"
+    if tier is Tier.STRONG:
+        return tier, 10.0, "Well-known company"
+    if tier is Tier.KNOWN:
+        return tier, 5.0, "Recognised company"
+    return tier, 0.0, None
+
+
+def _score_experience(
+    job_data: dict, title_lower: str, jd_lower: str, experience_years: int
+) -> Tuple[float, Optional[str]]:
+    exp_str = job_data.get("experience_required", "")
+    exp_range = (
+        parse_experience_years(exp_str)
+        or parse_experience_years(title_lower)
+        or parse_experience_years(jd_lower)
+    )
+    if not exp_range:
+        return 0.0, None
+    min_y, _max_y = exp_range
+    if min_y <= experience_years + 0.5:
+        return 8.0, "Experience fits profile"
+    if min_y <= experience_years + 1.5:
+        return 3.0, None
+    return -10.0, None
+
+
 def score_job(
     job_data: dict,
     target_roles: List[str],
@@ -46,77 +119,34 @@ def score_job(
 
     title = job_data.get("title", "")
     title_lower = title.lower()
-    company = job_data.get("company", "").lower()
     platform = job_data.get("platform", "")
     location = job_data.get("location", "").lower()
     jd_text = job_data.get("jd_text", "") or ""
     jd_lower = jd_text[:3000].lower()
 
-    if platform == "company_careers":
-        if len(jd_text) >= 200:
-            score += 14
-            reasons.append("Direct career site (with JD)")
-        else:
-            score += 4
-            reasons.append("Direct career site")
-    elif platform == "linkedin":
-        score += 8
-        reasons.append("LinkedIn listing")
-    elif platform == "naukri":
-        score += 10
-        reasons.append("Naukri (0-2 yr filter)")
+    delta, reason = _score_platform(platform, jd_text)
+    score += delta
+    if reason:
+        reasons.append(reason)
 
-    exact, partial = _title_matches_role(title, target_roles)
-    if exact:
-        score += 20
-        reasons.append("Strong role match")
-    elif partial:
-        score += 12
-        reasons.append("Partial role match")
+    delta, role_reasons = _score_role_and_entry(title, title_lower, target_roles)
+    score += delta
+    reasons.extend(role_reasons)
 
-    if any(sig in title_lower for sig in ENTRY_TITLE_SIGNALS):
-        score += 14
-        reasons.append("Entry-level signals")
+    delta, reason = _score_location(location, title_lower, jd_lower, preferred_locations)
+    score += delta
+    if reason:
+        reasons.append(reason)
 
-    loc_hit = False
-    for loc in preferred_locations:
-        ll = loc.lower().strip()
-        if ll and (ll in location or ll in jd_lower):
-            score += 10
-            reasons.append(f"Location: {loc}")
-            loc_hit = True
-            break
-    if not loc_hit and ("remote" in location or "remote" in title_lower):
-        if any(m in location for m in ("india", "bengaluru", "bangalore", "hyderabad", "pune", "noida", "gurgaon", "gurugram")):
-            score += 8
-            reasons.append("Remote-friendly")
+    tier, delta, reason = _score_tier(job_data)
+    score += delta
+    if reason:
+        reasons.append(reason)
 
-    tier = company_tier(job_data.get("company", ""))
-    if tier >= Tier.ELITE:
-        score += 14
-        reasons.append(f"{tier.name.capitalize()} company")
-    elif tier is Tier.STRONG:
-        score += 10
-        reasons.append("Well-known company")
-    elif tier is Tier.KNOWN:
-        score += 5
-        reasons.append("Recognised company")
-
-    exp_str = job_data.get("experience_required", "")
-    exp_range = (
-        parse_experience_years(exp_str)
-        or parse_experience_years(title_lower)
-        or parse_experience_years(jd_lower)
-    )
-    if exp_range:
-        min_y, max_y = exp_range
-        if min_y <= experience_years + 0.5:
-            score += 8
-            reasons.append("Experience fits profile")
-        elif min_y <= experience_years + 1.5:
-            score += 3
-        else:
-            score -= 10
+    delta, reason = _score_experience(job_data, title_lower, jd_lower, experience_years)
+    score += delta
+    if reason:
+        reasons.append(reason)
 
     if len(jd_text) > 400:
         score += 5

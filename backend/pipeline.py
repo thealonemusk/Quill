@@ -6,6 +6,7 @@ import json
 import re
 import urllib.parse
 from datetime import datetime, timedelta
+from typing import List, Tuple
 
 from loguru import logger
 from sqlalchemy.orm import Session
@@ -101,6 +102,86 @@ def _known_jobs(db: Session):
     return urls, dups
 
 
+def _record_filtered_job(db, job_data: dict, reason: str, ledger, logger_message: str) -> None:
+    logger.info(logger_message)
+    seen_ledger.record(db, job_data, "filtered", reason, cache=ledger)
+
+
+def _upsert_passes_filters(
+    db, job_data: dict, ledger, min_score: float, max_exp_years: int,
+    region: str, excluded: List[str],
+) -> bool:
+    title = job_data.get("title", "")
+    company = job_data.get("company", "")
+
+    if excluded and company:
+        company_lower = company.lower()
+        if any(exc in company_lower for exc in excluded):
+            _record_filtered_job(
+                db, job_data, f"Excluded company: {company}", ledger,
+                f"Skipping excluded company: {company}",
+            )
+            return False
+
+    ok, reason = passes_hard_filters(job_data, max_years=max_exp_years, region=region)
+    if not ok:
+        _record_filtered_job(db, job_data, reason, ledger,
+                             f"Hard filter excluded [{company} - {title}]: {reason}")
+        return False
+
+    if job_data.get("platform") == "company_careers":
+        eligible, reason = is_career_listing_eligible(job_data)
+        if not eligible:
+            _record_filtered_job(db, job_data, reason, ledger,
+                                 f"Career listing excluded [{company} - {title}]: {reason}")
+            return False
+
+    preferred = (
+        EUROPE_PREFERRED_LOCATIONS if region == "europe"
+        else settings.preferred_locations_list
+    )
+    score, fit_reason = score_job(
+        job_data,
+        target_roles=settings.target_roles_list,
+        preferred_locations=preferred,
+        experience_years=max_exp_years,
+    )
+    if score < min_score:
+        reason = f"Below min score: {score} < {min_score}"
+        _record_filtered_job(
+            db, job_data, reason, ledger,
+            f"Below min score ({score} < {min_score}): [{company} - {title}]",
+        )
+        return False
+
+    job_data["score"] = score
+    job_data["fit_reason"] = fit_reason
+    return True
+
+
+def _new_job_row(job_data: dict, url: str) -> Job:
+    return Job(
+        title=job_data.get("title", ""),
+        company=job_data.get("company", ""),
+        platform=job_data.get("platform", ""),
+        url=url,
+        location=job_data.get("location", ""),
+        experience_required=job_data.get("experience_required", ""),
+        salary_range=job_data.get("salary_range", ""),
+        jd_text=job_data.get("jd_text", ""),
+        relevance_score=job_data.get("score", 0.0),
+        fit_reason=job_data.get("fit_reason", ""),
+        missing_skills=json.dumps(job_data.get("missing_skills", [])),
+        seniority_level=job_data.get("seniority_level", ""),
+        is_engineering_role=job_data.get("is_engineering_role", True),
+        easy_apply=job_data.get("easy_apply", False),
+        recruiter_name=job_data.get("recruiter_name", ""),
+        recruiter_profile=job_data.get("recruiter_profile", ""),
+        ats_type=job_data.get("ats_type") or detect_ats(url),
+        status="discovered",
+    )
+
+
 def upsert_jobs(jobs: list, db: Session) -> int:
     """Insert new jobs, skipping anything the seen ledger says we already handled.
 
@@ -120,8 +201,8 @@ def upsert_jobs(jobs: list, db: Session) -> int:
 
     max_exp_years = getattr(settings, "experience_years", 2)
     min_score = getattr(settings, "min_relevance_score", 55)
-
     excluded = [c.lower() for c in settings.excluded_companies_list if c.strip()]
+    region = settings.active_region
 
     for job_data in jobs:
         url = job_data.get("url", "")
@@ -144,47 +225,10 @@ def upsert_jobs(jobs: list, db: Session) -> int:
             logger.debug(f"Seen ledger blocked [{company} - {title}]")
             continue
 
-        if excluded and company:
-            company_lower = company.lower()
-            if any(exc in company_lower for exc in excluded):
-                logger.info(f"Skipping excluded company: {company}")
-                seen_ledger.record(db, job_data, "filtered", f"Excluded company: {company}", cache=ledger)
-                continue
-
-        region = settings.active_region
-        ok, reason = passes_hard_filters(job_data, max_years=max_exp_years, region=region)
-        if not ok:
-            logger.info(f"Hard filter excluded [{company} - {title}]: {reason}")
-            seen_ledger.record(db, job_data, "filtered", reason, cache=ledger)
+        if not _upsert_passes_filters(
+            db, job_data, ledger, min_score, max_exp_years, region, excluded,
+        ):
             continue
-
-        if job_data.get("platform") == "company_careers":
-            eligible, reason = is_career_listing_eligible(job_data)
-            if not eligible:
-                logger.info(f"Career listing excluded [{company} - {title}]: {reason}")
-                seen_ledger.record(db, job_data, "filtered", reason, cache=ledger)
-                continue
-
-        preferred = (
-            EUROPE_PREFERRED_LOCATIONS if region == "europe"
-            else settings.preferred_locations_list
-        )
-        score, fit_reason = score_job(
-            job_data,
-            target_roles=settings.target_roles_list,
-            preferred_locations=preferred,
-            experience_years=max_exp_years,
-        )
-        if score < min_score:
-            logger.info(f"Below min score ({score} < {min_score}): [{company} - {title}]")
-            seen_ledger.record(
-                db, job_data, "filtered", f"Below min score: {score} < {min_score}",
-                cache=ledger,
-            )
-            continue
-
-        job_data["score"] = score
-        job_data["fit_reason"] = fit_reason
 
         # Added only once a job passes, so a richer duplicate later in the
         # batch can still win over a thin one seen first.
@@ -200,29 +244,8 @@ def upsert_jobs(jobs: list, db: Session) -> int:
         if dkey and _is_duplicate(known_dups.get(dkey), host):
             continue
 
-        missing_skills = json.dumps(job_data.get("missing_skills", []))
-        job = Job(
-            title=job_data.get("title", ""),
-            company=job_data.get("company", ""),
-            platform=job_data.get("platform", ""),
-            url=url,
-            location=job_data.get("location", ""),
-            experience_required=job_data.get("experience_required", ""),
-            salary_range=job_data.get("salary_range", ""),
-            jd_text=job_data.get("jd_text", ""),
-            relevance_score=job_data.get("score", 0.0),
-            fit_reason=job_data.get("fit_reason", ""),
-            missing_skills=missing_skills,
-            seniority_level=job_data.get("seniority_level", ""),
-            is_engineering_role=job_data.get("is_engineering_role", True),
-            easy_apply=job_data.get("easy_apply", False),
-            recruiter_name=job_data.get("recruiter_name", ""),
-            recruiter_profile=job_data.get("recruiter_profile", ""),
-            ats_type=job_data.get("ats_type") or detect_ats(url),
-            status="discovered",
-        )
-        db.add(job)
-        seen_ledger.record(db, job_data, "discovered", fit_reason, cache=ledger)
+        db.add(_new_job_row(job_data, url))
+        seen_ledger.record(db, job_data, "discovered", job_data["fit_reason"], cache=ledger)
         count += 1
     db.commit()
     return count
@@ -276,6 +299,59 @@ def purge_stale_discovered_jobs(db: Session, max_age_hours: int = JOB_FRESHNESS_
     return removed
 
 
+async def _collect_platform_jobs(
+    platforms: list, roles: list, max_jobs_per_platform: int, headless: bool
+) -> Tuple[List[dict], int, List[str]]:
+    all_raw_jobs: List[dict] = []
+    tasks = []
+
+    for key in platforms:
+        scrape_fn = SCRAPER_REGISTRY.get(key)
+        if not scrape_fn:
+            logger.warning(f"Unknown platform '{key}' — skipping")
+            continue
+        label = SCRAPER_LABELS.get(key, key)
+
+        async def run_one(fn=scrape_fn, name=key, display=label):
+            if should_stop():
+                logger.info(f"Scan stop requested — skipping {display}")
+                return name, []
+            logger.info(f"Scraping {display}...")
+            try:
+                jobs = await fn(roles=roles, max_jobs=max_jobs_per_platform, headless=headless)
+            except Exception as exc:
+                logger.error(f"{name} scraping error: {exc}")
+                return name, []
+            return name, jobs or []
+
+        tasks.append(run_one())
+
+    db = SessionLocal()
+    visited_removed = 0
+    new_count = 0
+    try:
+        visited_removed = purge_visited_jobs(db)
+        if visited_removed:
+            logger.info(f"Removed {visited_removed} previously visited jobs")
+
+        for finished in asyncio.as_completed(tasks) if tasks else []:
+            try:
+                name, result = await finished
+            except Exception as exc:
+                logger.error(f"Platform scraping error: {exc}")
+                continue
+            if not result:
+                logger.info(f"{name}: 0 jobs")
+                continue
+            all_raw_jobs.extend(result)
+            added = upsert_jobs(result, db)
+            new_count += added
+            logger.info(f"{name}: {len(result)} jobs ({added} new in db)")
+    finally:
+        db.close()
+    return all_raw_jobs, new_count, visited_removed
+
+
 async def run_scan_pipeline(
     platforms: list = None,
     max_jobs_per_platform: int = 400,
@@ -301,57 +377,13 @@ async def run_scan_pipeline(
     # Per-scan, so a host throttled an hour ago is tried again now.
     http.reset_rate_limit_state()
 
-    all_raw_jobs = []
-    tasks = []
-
-    for key in platforms:
-        scrape_fn = SCRAPER_REGISTRY.get(key)
-        if not scrape_fn:
-            logger.warning(f"Unknown platform '{key}' — skipping")
-            continue
-
-        label = SCRAPER_LABELS.get(key, key)
-
-        async def run_one(fn=scrape_fn, name=key, display=label):
-            if should_stop():
-                logger.info(f"Scan stop requested — skipping {display}")
-                return name, []
-            logger.info(f"Scraping {display}...")
-            try:
-                jobs = await fn(roles=roles, max_jobs=max_jobs_per_platform, headless=headless)
-            except Exception as exc:
-                logger.error(f"{name} scraping error: {exc}")
-                return name, []
-            return name, jobs or []
-
-        tasks.append(run_one())
+    all_raw_jobs, new_count, visited_removed = await _collect_platform_jobs(
+        platforms, roles, max_jobs_per_platform, headless,
+    )
+    logger.info(f"Total raw jobs found: {len(all_raw_jobs)}")
 
     db = SessionLocal()
-    stale_removed = 0
-    visited_removed = 0
-    new_count = 0
     try:
-        visited_removed = purge_visited_jobs(db)
-        if visited_removed:
-            logger.info(f"Removed {visited_removed} previously visited jobs")
-
-        if tasks:
-            for finished in asyncio.as_completed(tasks):
-                try:
-                    name, result = await finished
-                except Exception as exc:
-                    logger.error(f"Platform scraping error: {exc}")
-                    continue
-                if not result:
-                    logger.info(f"{name}: 0 jobs")
-                    continue
-                all_raw_jobs.extend(result)
-                added = upsert_jobs(result, db)
-                new_count += added
-                logger.info(f"{name}: {len(result)} jobs ({added} new in db)")
-
-        logger.info(f"Total raw jobs found: {len(all_raw_jobs)}")
-
         stale_removed = purge_stale_discovered_jobs(db, max_age_hours=JOB_FRESHNESS_HOURS)
         if stale_removed:
             logger.info(f"Purged {stale_removed} stale discovered jobs (>{JOB_FRESHNESS_HOURS}h)")

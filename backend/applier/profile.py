@@ -272,31 +272,30 @@ def _defaults_from_settings() -> Dict[str, Any]:
     }
 
 
+def _merge_saved_profile(data: Dict[str, Any], saved: Dict[str, Any]) -> None:
+    data.update({k: v for k, v in saved.items() if v not in (None, "")})
+    for key in ("custom_answers", "education", "experience", "languages"):
+        if saved.get(key):
+            data[key] = saved[key]
+    if "auto_submit" in saved:
+        data["auto_submit"] = bool(saved["auto_submit"])
+    for key in ("address_line1", "address_line2", "state", "postal_code",
+                "salary_expectation", "notice_period", "earliest_start",
+                "cover_letter_template", "skills", "resume_path"):
+        if key in saved:
+            data[key] = saved[key]
+    for key in ("authorized_to_work", "require_sponsorship"):
+        if key in saved:
+            data[key] = bool(saved[key])
+
+
 def load_profile() -> ApplicantProfile:
     data = _defaults_from_settings()
     if PROFILE_PATH.exists():
         try:
             saved = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
-                data.update({k: v for k, v in saved.items() if v not in (None, "")})
-                if saved.get("custom_answers"):
-                    data["custom_answers"] = saved["custom_answers"]
-                if "auto_submit" in saved:
-                    data["auto_submit"] = bool(saved["auto_submit"])
-                if saved.get("education"):
-                    data["education"] = saved["education"]
-                if saved.get("experience"):
-                    data["experience"] = saved["experience"]
-                if saved.get("languages"):
-                    data["languages"] = saved["languages"]
-                for key in ("address_line1", "address_line2", "state", "postal_code",
-                            "salary_expectation", "notice_period", "earliest_start",
-                            "cover_letter_template", "skills", "resume_path"):
-                    if key in saved:
-                        data[key] = saved[key]
-                for key in ("authorized_to_work", "require_sponsorship"):
-                    if key in saved:
-                        data[key] = bool(saved[key])
+                _merge_saved_profile(data, saved)
         except (json.JSONDecodeError, OSError):
             pass
 

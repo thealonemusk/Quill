@@ -58,6 +58,81 @@ async def _finish(
     return await finish_application(page, scope, profile, auto_submit, job_id, filled_info, LOG_DIR)
 
 
+LEVER_MARKETING_WORDS = (
+    "marketing", "newsletter", "talent community", "talent network", "talent pool",
+    "future opportunit", "other opportunit", "similar roles", "similar positions",
+    "keep me updated", "keep me informed", "job alert", "promotional",
+)
+
+
+async def _fill_if_empty(loc, value: str) -> bool:
+    if not await loc.count():
+        return False
+    current = ""
+    try:
+        current = await loc.first.input_value()
+    except Exception:
+        pass
+    if current.strip():
+        return False
+    try:
+        await loc.first.fill(value)
+        return True
+    except Exception:
+        try:
+            await loc.first.select_option(label=value)
+            return True
+        except Exception:
+            return False
+
+
+async def _fill_greenhouse_fields(
+    scope: Page, page: Page, profile: ApplicantProfile, info: Dict[str, Any]
+) -> None:
+    for label, value in (
+        ("First Name", profile.first_name),
+        ("Last Name", profile.last_name),
+        ("Email", profile.email),
+        ("Phone", profile.phone_national() or profile.phone),
+        ("LinkedIn Profile", profile.linkedin),
+        ("Country", profile.country),
+        ("Location (City)", profile.city),
+    ):
+        if value and await _fill_if_empty(scope.get_by_label(label, exact=False), value):
+            info["filled"] = info.get("filled", 0) + 1
+
+    # Known Greenhouse ids if generic pass missed them
+    for sel, value in (
+        ("#first_name", profile.first_name),
+        ("#last_name", profile.last_name),
+        ("#email", profile.email),
+        ("#phone", profile.phone_e164() or profile.phone),
+        ('input[name="job_application[first_name]"]', profile.first_name),
+        ('input[name="job_application[last_name]"]', profile.last_name),
+        ('input[name="job_application[email]"]', profile.email),
+        ('input[name="job_application[phone]"]', profile.phone_e164() or profile.phone),
+        ('input[name="job_application[linkedin]"]', profile.linkedin),
+        ("#linkedin", profile.linkedin),
+    ):
+        if value and await _fill_if_empty(scope.locator(sel), value):
+            info["filled"] = info.get("filled", 0) + 1
+
+    loc_input = scope.locator('#job_application_location, input[name="job_application[location]"]')
+    try:
+        if await loc_input.count() and profile.location_string():
+            current = await loc_input.first.input_value()
+            if not current.strip():
+                await loc_input.first.fill(profile.location_string())
+                await page.wait_for_timeout(700)
+                opt = scope.locator('[role="option"], .autocomplete-result, ul li').filter(
+                    has_text=profile.city or profile.country
+                )
+                if await opt.count():
+                    await opt.first.click()
+    except Exception:
+        pass
+
+
 async def apply_greenhouse(
     page: Page,
     profile: ApplicantProfile,
@@ -74,90 +149,14 @@ async def apply_greenhouse(
     uploaded = await upload_resume(scope, resume, page=page)
     info = await fill_form(scope, profile, job_title, company)
     info["resume_uploaded"] = uploaded
-    for label, value in (
-        ("First Name", profile.first_name),
-        ("Last Name", profile.last_name),
-        ("Email", profile.email),
-        ("Phone", profile.phone_national() or profile.phone),
-        ("LinkedIn Profile", profile.linkedin),
-        ("Country", profile.country),
-        ("Location (City)", profile.city),
-    ):
-        if not value:
-            continue
-        loc = scope.get_by_label(label, exact=False)
-        try:
-            if not await loc.count():
-                continue
-            current = ""
-            try:
-                current = await loc.first.input_value()
-            except Exception:
-                pass
-            if current.strip():
-                continue
-            await loc.first.fill(value)
-            info["filled"] = info.get("filled", 0) + 1
-        except Exception:
-            try:
-                await loc.first.select_option(label=value)
-                info["filled"] = info.get("filled", 0) + 1
-            except Exception:
-                continue
-    # Known Greenhouse ids if generic pass missed them
-    for sel, value in (
-        ("#first_name", profile.first_name),
-        ("#last_name", profile.last_name),
-        ("#email", profile.email),
-        ("#phone", profile.phone_e164() or profile.phone),
-        ('input[name="job_application[first_name]"]', profile.first_name),
-        ('input[name="job_application[last_name]"]', profile.last_name),
-        ('input[name="job_application[email]"]', profile.email),
-        ('input[name="job_application[phone]"]', profile.phone_e164() or profile.phone),
-        ('input[name="job_application[linkedin]"]', profile.linkedin),
-        ("#linkedin", profile.linkedin),
-    ):
-        loc = scope.locator(sel)
-        try:
-            if await loc.count() and not (await loc.first.input_value()).strip() and value:
-                await loc.first.fill(value)
-                info["filled"] = info.get("filled", 0) + 1
-        except Exception:
-            continue
-    loc_input = scope.locator('#job_application_location, input[name="job_application[location]"]')
-    try:
-        if await loc_input.count() and profile.location_string():
-            current = await loc_input.first.input_value()
-            if not current.strip():
-                await loc_input.first.fill(profile.location_string())
-                await page.wait_for_timeout(700)
-                opt = scope.locator('[role="option"], .autocomplete-result, ul li').filter(
-                    has_text=profile.city or profile.country
-                )
-                if await opt.count():
-                    await opt.first.click()
-    except Exception:
-        pass
+    await _fill_greenhouse_fields(scope, page, profile, info)
     return await _finish(page, scope, profile, auto_submit, job_id, info)
 
 
-async def apply_lever(
-    page: Page,
-    profile: ApplicantProfile,
-    resume: Path,
-    job_title: str,
-    company: str,
-    auto_submit: bool,
-    job_id: str,
-) -> Dict[str, Any]:
-    url = page.url
-    apply = apply_url_for_ats(url, "lever")
-    if "/apply" not in url:
-        await _goto(page, apply)
-    await dismiss_overlays(page)
-    uploaded = await upload_resume(page, resume, page=page)
-    info = await fill_form(page, profile, job_title, company)
-    info["resume_uploaded"] = uploaded
+async def _fill_lever_named_fields(
+    page: Page, profile: ApplicantProfile, job_title: str, company: str,
+    info: Dict[str, Any],
+) -> None:
     named = {
         'input[name="name"]': profile.full_name,
         'input[name="email"]': profile.email,
@@ -182,6 +181,9 @@ async def apply_lever(
                     info["filled"] = info.get("filled", 0) + 1
         except Exception:
             continue
+
+
+async def _tick_lever_required_boxes(page: Page) -> None:
     # Only required boxes, and never one that opts him into marketing. This
     # used to tick every `name*="consent"` box too, which on Lever includes the
     # optional "contact me about future opportunities" opt-in — answering Yes
@@ -206,17 +208,63 @@ async def apply_lever(
                      return parts.join(' ').toLowerCase();
                    }"""
             )
-            if any(x in (text or "") for x in (
-                "marketing", "newsletter", "talent community", "talent network", "talent pool",
-                "future opportunit", "other opportunit", "similar roles", "similar positions",
-                "keep me updated", "keep me informed", "job alert", "promotional",
-            )):
+            if any(x in (text or "") for x in LEVER_MARKETING_WORDS):
                 logger.info(f"Lever: left a marketing-style checkbox for review: {(text or '')[:80]!r}")
                 continue
             await box.check()
         except Exception:
             continue
+
+
+async def apply_lever(
+    page: Page,
+    profile: ApplicantProfile,
+    resume: Path,
+    job_title: str,
+    company: str,
+    auto_submit: bool,
+    job_id: str,
+) -> Dict[str, Any]:
+    url = page.url
+    apply = apply_url_for_ats(url, "lever")
+    if "/apply" not in url:
+        await _goto(page, apply)
+    await dismiss_overlays(page)
+    uploaded = await upload_resume(page, resume, page=page)
+    info = await fill_form(page, profile, job_title, company)
+    info["resume_uploaded"] = uploaded
+    await _fill_lever_named_fields(page, profile, job_title, company, info)
+    await _tick_lever_required_boxes(page)
     return await _finish(page, page, profile, auto_submit, job_id, info)
+
+
+async def _click_external_apply_selector(page: Page, sel: str) -> Optional[tuple[Page, str]]:
+    loc = page.locator(sel)
+    try:
+        if not await loc.count() or not await loc.first.is_visible():
+            return None
+        text = await control_text(loc.first)
+        if "easy apply" in text:
+            return None
+        # `has-text("Apply")` also finds "Submit Application".
+        if reads_as_submit(text) or await is_submit_control(loc.first):
+            return None
+        href = await loc.first.get_attribute("href")
+        existing = list(page.context.pages)
+        if href:
+            target = urljoin(page.url, href)
+            if urlparse(target).netloc and urlparse(target).netloc != urlparse(page.url).netloc:
+                await _goto(page, target)
+                return page, detect_ats(page.url) or "custom"
+        await loc.first.click()
+        opened = await page_opened_since(page.context, existing, timeout_ms=10000)
+        if opened:
+            return opened, detect_ats(opened.url) or "custom"
+        await wait_settled(page, 1200)
+        page = await offsite_page(page)
+        return page, detect_ats(page.url) or "custom"
+    except Exception:
+        return None
 
 
 async def follow_external_apply(page: Page) -> tuple[Page, str]:
@@ -252,33 +300,9 @@ async def follow_external_apply(page: Page) -> tuple[Page, str]:
         'a:has-text("Apply")',
     ]
     for sel in selectors:
-        loc = page.locator(sel)
-        try:
-            if not await loc.count() or not await loc.first.is_visible():
-                continue
-            text = await control_text(loc.first)
-            if "easy apply" in text:
-                continue
-            # `has-text("Apply")` also finds "Submit Application".
-            if reads_as_submit(text) or await is_submit_control(loc.first):
-                continue
-            href = await loc.first.get_attribute("href")
-            existing = list(page.context.pages)
-            if href:
-                target = urljoin(page.url, href)
-                if urlparse(target).netloc and urlparse(target).netloc != urlparse(page.url).netloc:
-                    await _goto(page, target)
-                    return page, detect_ats(page.url) or "custom"
-            await loc.first.click()
-            opened = await page_opened_since(page.context, existing, timeout_ms=10000)
-            if opened:
-                page = opened
-            else:
-                await wait_settled(page, 1200)
-                page = await offsite_page(page)
-            return page, detect_ats(page.url) or "custom"
-        except Exception:
-            continue
+        result = await _click_external_apply_selector(page, sel)
+        if result:
+            return result
 
     existing = list(page.context.pages)
     clicked = await click_apply(page)
@@ -289,7 +313,6 @@ async def follow_external_apply(page: Page) -> tuple[Page, str]:
         else:
             await wait_settled(page, 1200)
             page = await offsite_page(page)
-        return page, detect_ats(page.url) or "custom"
     return page, detect_ats(page.url) or "custom"
 
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Sequence
 
 from backend.applier.routing import Route, Routing, route_job
 
@@ -365,32 +365,24 @@ class Candidate:
         }
 
 
-def evaluate(job, preferred_locations: Sequence[str]) -> Candidate:
-    """Score one job against every criterion, keeping the reasoning."""
-    tier = company_tier(job.company or "")
-    routing = route_job(job)
-    reasons: List[str] = []
-    rejected = ""
-
+def _evaluate_rejection(
+    tier: Tier, routing: Routing, r_score: float, l_score: float, job
+) -> str:
     if tier is Tier.EXCLUDED:
-        rejected = "staffing agency or IT services company"
+        return "staffing agency or IT services company"
+    if r_score <= 0:
+        return "title is not an eligible engineering role"
+    if l_score <= 0:
+        return f"location not in scope ({job.location or 'unknown'})"
+    if routing.route is Route.MANUAL:
+        return "no reachable application form"
+    return ""
 
-    r_score = role_score(job.title or "")
-    if not rejected and r_score <= 0:
-        rejected = "title is not an eligible engineering role"
 
-    l_score = location_score(job.location or "", preferred_locations)
-    if not rejected and l_score <= 0:
-        rejected = f"location not in scope ({job.location or 'unknown'})"
-
-    if not rejected and routing.route is Route.MANUAL:
-        rejected = "no reachable application form"
-
-    t_points = TIER_POINTS.get(tier, 0.0)
-    score = t_points + r_score + l_score + ROUTE_POINTS.get(routing.route, 0.0)
-    # Keep a little of the scan's own relevance signal without letting it dominate.
-    score += min(float(getattr(job, "relevance_score", 0) or 0), 100.0) * 0.08
-
+def _evaluate_reasons(
+    tier: Tier, routing: Routing, r_score: float, l_score: float
+) -> List[str]:
+    reasons: List[str] = []
     if tier >= Tier.STRONG:
         reasons.append(f"{tier.name.lower()} company")
     if r_score >= 30:
@@ -405,6 +397,22 @@ def evaluate(job, preferred_locations: Sequence[str]) -> Candidate:
         reasons.append(f"auto-appliable ({routing.ats})")
     elif routing.route is Route.LOGIN:
         reasons.append(f"needs {routing.ats} sign-in")
+    return reasons
+
+
+def evaluate(job, preferred_locations: Sequence[str]) -> Candidate:
+    """Score one job against every criterion, keeping the reasoning."""
+    tier = company_tier(job.company or "")
+    routing = route_job(job)
+    r_score = role_score(job.title or "")
+    l_score = location_score(job.location or "", preferred_locations)
+    rejected = _evaluate_rejection(tier, routing, r_score, l_score, job)
+
+    t_points = TIER_POINTS.get(tier, 0.0)
+    score = t_points + r_score + l_score + ROUTE_POINTS.get(routing.route, 0.0)
+    # Keep a little of the scan's own relevance signal without letting it dominate.
+    score += min(float(getattr(job, "relevance_score", 0) or 0), 100.0) * 0.08
+    reasons = _evaluate_reasons(tier, routing, r_score, l_score)
 
     return Candidate(
         job_id=job.id,

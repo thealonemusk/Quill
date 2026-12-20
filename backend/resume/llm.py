@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from loguru import logger
 
@@ -183,6 +183,63 @@ def _is_outage(exc: Exception) -> bool:
     return type(exc).__name__ in {"APITimeoutError", "APIConnectionError", "Timeout", "ConnectError"}
 
 
+def _wait_for_attempt(exc: Exception, attempt: int, budget: int) -> Tuple[Optional[float], int]:
+    wait = _wait_for(exc, attempt)
+    # A reasoning model can spend the whole budget thinking — seen
+    # on openrouter/free. A bigger budget is a different request,
+    # so one retry with double is worth it; the same one is not.
+    if isinstance(exc, _Truncated) and budget < MAX_TOKENS_CEILING:
+        budget = min(budget * 2, MAX_TOKENS_CEILING)
+        wait = 0.0
+    return wait, budget
+
+
+def _record_attempt_failure(chosen: str, exc: Exception, attempt: int, wait: Optional[float]) -> bool:
+    final = wait is None or attempt == MAX_ATTEMPTS - 1
+    logger.warning(
+        f"LLM call failed (attempt {attempt + 1}/{MAX_ATTEMPTS}, {provider()}/{chosen}): "
+        f"{str(exc)[:300]}" + ("" if final else f" — retrying in {wait:.0f}s")
+    )
+    if final and _is_outage(exc):
+        # Overloaded, out of quota, or retired: sit it out, so the next job goes
+        # straight to the fallback or the offline path.
+        pause = DAILY_COOLDOWN_S if _is_daily_quota(exc) else COOLDOWN_S
+        _down_until[chosen] = time.time() + pause
+    return final
+
+
+def _parse_json_reply(response, budget: int) -> Dict[str, Any]:
+    # A provider can answer 200 with no choices (an upstream error body);
+    # that used to surface as a bare TypeError.
+    if not getattr(response, "choices", None):
+        raise ValueError("reply had no choices")
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise _Truncated(f"reply cut off at max_tokens={budget}")
+    content = (choice.message.content or "").strip()
+    if not content:
+        raise ValueError("empty response")
+    data = json.loads(content)
+    # Callers do data.get(...). A list or a bare string used to raise
+    # AttributeError outside their try and fail the job's tailoring.
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+    return data
+
+
+def _call_chat_json(client, chosen: str, system: str, user: str, limit_key: str, budget: int) -> Dict[str, Any]:
+    response = client.chat.completions.create(
+        model=chosen,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        response_format={"type": "json_object"},
+        **{limit_key: budget},
+    )
+    return _parse_json_reply(response, budget)
+
+
 def ask_json(
     system: str,
     user: str,
@@ -210,51 +267,11 @@ def ask_json(
             continue
         for attempt in range(MAX_ATTEMPTS):
             try:
-                response = client.chat.completions.create(
-                    model=chosen,
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    response_format={"type": "json_object"},
-                    **{limit_key: budget},
-                )
-                # A provider can answer 200 with no choices (an upstream
-                # error body); that used to surface as a bare TypeError.
-                if not getattr(response, "choices", None):
-                    raise ValueError("reply had no choices")
-                choice = response.choices[0]
-                if getattr(choice, "finish_reason", None) == "length":
-                    raise _Truncated(f"reply cut off at max_tokens={budget}")
-                content = (choice.message.content or "").strip()
-                if not content:
-                    raise ValueError("empty response")
-                data = json.loads(content)
-                # Callers do data.get(...). A list or a bare string used to raise
-                # AttributeError outside their try and fail the job's tailoring.
-                if not isinstance(data, dict):
-                    raise ValueError(f"expected a JSON object, got {type(data).__name__}")
-                return data
+                return _call_chat_json(client, chosen, system, user, limit_key, budget)
             except Exception as exc:  # noqa: BLE001 - retried, then surfaced
                 last_error = exc
-                wait = _wait_for(exc, attempt)
-                # A reasoning model can spend the whole budget thinking — seen
-                # on openrouter/free. A bigger budget is a different request,
-                # so one retry with double is worth it; the same one is not.
-                if isinstance(exc, _Truncated) and budget < MAX_TOKENS_CEILING:
-                    budget = min(budget * 2, MAX_TOKENS_CEILING)
-                    wait = 0.0
-                final = wait is None or attempt == MAX_ATTEMPTS - 1
-                logger.warning(
-                    f"LLM call failed (attempt {attempt + 1}/{MAX_ATTEMPTS}, {provider()}/{chosen}): "
-                    f"{str(exc)[:300]}" + ("" if final else f" — retrying in {wait:.0f}s")
-                )
-                if final:
-                    # Overloaded, out of quota, or retired: sit it out, so the
-                    # next job goes straight to the fallback or the offline path.
-                    if _is_outage(exc):
-                        pause = DAILY_COOLDOWN_S if _is_daily_quota(exc) else COOLDOWN_S
-                        _down_until[chosen] = time.time() + pause
+                wait, budget = _wait_for_attempt(exc, attempt, budget)
+                if _record_attempt_failure(chosen, exc, attempt, wait):
                     break
                 time.sleep(wait)
 

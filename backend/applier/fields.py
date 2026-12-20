@@ -380,6 +380,58 @@ def _job_countries(location: str) -> set:
     return {"india"} if _india_in(n) and not _abroad_in(n) else set()
 
 
+def _work_auth_countries(label_n: str) -> set:
+    named = _countries_in(label_n)
+    if not named:
+        named = _job_countries(JOB_LOCATION.get())
+    if APPLY_REGION.get() == "europe" and not named:
+        from backend.scrapers.filter_utils import europe_countries_in
+
+        named = europe_countries_in(JOB_LOCATION.get())
+    return named
+
+
+def _matching_custom_answer(profile: ApplicantProfile, label_n: str, named: set) -> Optional[str]:
+    best, best_len = None, 0
+    for needle, answer in (profile.custom_answers or {}).items():
+        needle_n = _norm(needle)
+        if (_has_phrase(label_n, needle_n) and _countries_in(needle_n) == named
+                and len(needle_n) > best_len):
+            best, best_len = str(answer), len(needle_n)
+    return best
+
+
+def _europe_auth_answer(label_n: str, auth: bool, sponsor: bool, named: set) -> Optional[str]:
+    from backend.scrapers.filter_utils import EUROPE_COUNTRIES
+
+    if not named <= set(EUROPE_COUNTRIES):
+        return None
+    if auth and sponsor:
+        return "No" if _has_phrase(label_n, "without") else ""
+    if sponsor:
+        return "Yes"
+    return "No"
+
+
+def _home_auth_answer(
+    profile: ApplicantProfile, label_n: str, auth: bool, sponsor: bool,
+    named: set, home: str,
+) -> str:
+    if named == {home}:
+        if auth and sponsor:
+            # "authorized to work in India without sponsorship" is one yes/no
+            # fact; "authorized ..., or will you require sponsorship?" is two.
+            if _has_phrase(label_n, "without"):
+                return _bool_text(profile.authorized_to_work and not profile.require_sponsorship)
+            return ""
+        if sponsor:
+            return _bool_text(profile.require_sponsorship)
+        return _bool_text(profile.authorized_to_work)
+    if home in named or sponsor:
+        return ""
+    return "No"
+
+
 def work_auth_answer(profile: ApplicantProfile, label: str) -> Optional[str]:
     """
     The answer to a work-authorisation or sponsorship question, or None if
@@ -408,57 +460,23 @@ def work_auth_answer(profile: ApplicantProfile, label: str) -> Optional[str]:
     sponsor = any(_has_phrase(n, x) for x in SPONSORSHIP_NEEDLES)
     if not (auth or sponsor):
         return None
-    named = _countries_in(n)
+    named = _work_auth_countries(n)
     home = _home_country(profile)
-    # "Will you require sponsorship?" and "…in the country where this job is
-    # located?" name no country — they mean the job's. When the job is known,
-    # its location answers that; when it is not, the question stays blank.
-    if not named:
-        named = _job_countries(JOB_LOCATION.get())
-    # "London" names no country in COUNTRY_NAMES. Europe mode maps the city.
-    if APPLY_REGION.get() == "europe" and not named:
-        from backend.scrapers.filter_utils import europe_countries_in
-
-        named = europe_countries_in(JOB_LOCATION.get())
     if not named or not home:
         return ""
 
-    best, best_len = None, 0
-    for needle, answer in (profile.custom_answers or {}).items():
-        needle_n = _norm(needle)
-        if (_has_phrase(n, needle_n) and _countries_in(needle_n) == named
-                and len(needle_n) > best_len):
-            best, best_len = str(answer), len(needle_n)
+    best = _matching_custom_answer(profile, n, named)
     if best is not None:
         return best
 
     # Europe mode is his instruction that he needs a visa in these
     # countries. A US question is not one of them, and stays blank.
     if APPLY_REGION.get() == "europe":
-        from backend.scrapers.filter_utils import EUROPE_COUNTRIES
+        region_answer = _europe_auth_answer(n, auth, sponsor, named)
+        if region_answer is not None:
+            return region_answer
 
-        if named <= set(EUROPE_COUNTRIES):
-            if auth and sponsor:
-                if _has_phrase(n, "without"):
-                    return "No"
-                return ""
-            if sponsor:
-                return "Yes"
-            return "No"
-
-    if named == {home}:
-        if auth and sponsor:
-            # "authorized to work in India without sponsorship" is one yes/no
-            # fact; "authorized ..., or will you require sponsorship?" is two.
-            if _has_phrase(n, "without"):
-                return _bool_text(profile.authorized_to_work and not profile.require_sponsorship)
-            return ""
-        if sponsor:
-            return _bool_text(profile.require_sponsorship)
-        return _bool_text(profile.authorized_to_work)
-    if home in named or sponsor:
-        return ""
-    return "No"
+    return _home_auth_answer(profile, n, auth, sponsor, named, home)
 
 
 def resolve_value(profile: ApplicantProfile, label: str, job_title: str = "", company: str = "") -> str:
@@ -496,11 +514,67 @@ def resolve_value(profile: ApplicantProfile, label: str, job_title: str = "", co
     return ""
 
 
+def _pick_decline_option(
+    cleaned: List[Tuple[str, str]], desired_norm: str
+) -> Optional[str]:
+    declines = [(opt, n) for opt, n in cleaned if _is_decline(n)]
+    if not declines:
+        return None
+    want = _tokens(desired_norm)
+    return max(declines, key=lambda pair: len(_tokens(pair[1]) & want))[0]
+
+
+def _pick_partial_option(
+    candidates: List[Tuple[str, str]], desired_norm: str
+) -> Optional[str]:
+    partials = [(opt, n) for opt, n in candidates
+                if _has_phrase(n, desired_norm) or _has_phrase(desired_norm, n)]
+    if not partials:
+        return None
+
+    def rank(pair: Tuple[str, str]) -> Tuple[int, int]:
+        _, n = pair
+        starts_with = 0 if n.startswith(desired_norm) else 1
+        return (starts_with, abs(len(n) - len(desired_norm)))
+
+    return min(partials, key=rank)[0]
+
+
+def _pick_subset_option(
+    candidates: List[Tuple[str, str]], desired_norm: str
+) -> Optional[str]:
+    want = _tokens(desired_norm)
+    if not want:
+        return None
+    subsets = []
+    for opt, n in candidates:
+        have = _tokens(n)
+        # Sharing only the negation is not the same answer ("No" vs "None").
+        if (have & want) - {"not"} and (have <= want or want <= have):
+            subsets.append((len(have & want), -len(have ^ want), opt))
+    return max(subsets)[2] if subsets else None
+
+
+def _pick_polarity_option(
+    cleaned: List[Tuple[str, str]], desired_norm: str
+) -> Optional[str]:
+    if desired_norm in YES_TRUE or desired_norm == "yes":
+        for opt, n in cleaned:
+            if n in {"yes", "y", "true"} or n.startswith("yes "):
+                return opt
+    if desired_norm in {"no", "false", "n"}:
+        for opt, n in cleaned:
+            if n in {"no", "n", "false"} or n.startswith("no "):
+                return opt
+    return None
+
+
 def pick_option(options: List[str], desired: str) -> Optional[str]:
     if not options or not desired:
         return None
     d = _norm(desired)
-    cleaned = [(opt, _norm(opt)) for opt in options if _norm(opt) and _norm(opt) not in {"select", "select an option", "please select", "-"}]
+    cleaned = [(opt, _norm(opt)) for opt in options
+               if _norm(opt) and _norm(opt) not in {"select", "select an option", "please select", "-"}]
     if not cleaned:
         return None
     for opt, n in cleaned:
@@ -511,11 +585,7 @@ def pick_option(options: List[str], desired: str) -> Optional[str]:
     # the partial match below, where "no" inside "I do *no*t want to answer"
     # picked "No" — a factual answer to a disability question he declined.
     if _is_decline(d):
-        declines = [(opt, n) for opt, n in cleaned if _is_decline(n)]
-        if not declines:
-            return None
-        want = _tokens(d)
-        return max(declines, key=lambda pair: len(_tokens(pair[1]) & want))[0]
+        return _pick_decline_option(cleaned, d)
 
     # Everything below compares whole words, and only between answers of the
     # same polarity: "I am not a protected veteran" shares two words with
@@ -528,39 +598,19 @@ def pick_option(options: List[str], desired: str) -> Optional[str]:
     # document order. A phone-country list matches "India" against "British
     # Indian Ocean Territory" long before it reaches "India +91"; taking the
     # earliest hit picks the wrong country.
-    partials = [(opt, n) for opt, n in candidates if _has_phrase(n, d) or _has_phrase(d, n)]
-    if partials:
-        def rank(pair: Tuple[str, str]) -> Tuple[int, int]:
-            _, n = pair
-            starts_with = 0 if n.startswith(d) else 1
-            return (starts_with, abs(len(n) - len(d)))
-
-        return min(partials, key=rank)[0]
+    partial = _pick_partial_option(candidates, d)
+    if partial:
+        return partial
 
     # The same answer worded differently: every meaningful word of one is in
     # the other ("Not a Veteran" for "I am not a protected veteran").
-    want = _tokens(d)
-    if want:
-        subsets = []
-        for opt, n in candidates:
-            have = _tokens(n)
-            # Sharing only the negation is not the same answer ("No" vs "None").
-            if (have & want) - {"not"} and (have <= want or want <= have):
-                subsets.append((len(have & want), -len(have ^ want), opt))
-        if subsets:
-            return max(subsets)[2]
+    subset = _pick_subset_option(candidates, d)
+    if subset:
+        return subset
 
-    if d in YES_TRUE or d == "yes":
-        for opt, n in cleaned:
-            if n in {"yes", "y", "true"} or n.startswith("yes "):
-                return opt
-    if d in {"no", "false", "n"}:
-        for opt, n in cleaned:
-            if n in {"no", "n", "false"} or n.startswith("no "):
-                return opt
     # No "only one option, so take it": a lone option is still the wrong
     # answer when it does not match.
-    return None
+    return _pick_polarity_option(cleaned, d)
 
 
 # Phrases that decline to answer. Not "not listed" ("my gender is not listed"

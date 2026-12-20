@@ -13,7 +13,7 @@ answers per entry, reading down the profile's experience/education lists.
 from __future__ import annotations
 
 import re
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 from backend.applier.profile import ApplicantProfile, Education, Experience, Language
 

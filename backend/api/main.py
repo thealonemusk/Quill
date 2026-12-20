@@ -623,7 +623,7 @@ def update_profile(payload: dict):
     try:
         profile = save_profile(payload)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     data = profile.to_dict()
     data["missing"] = profile.missing_required()
     data["has_resume"] = profile.resume_file() is not None

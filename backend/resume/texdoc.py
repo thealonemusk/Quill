@@ -267,7 +267,7 @@ class TexDoc:
         for members in groups.values():
             gaps = (
                 self.source[a.outer_end:b.outer_start]
-                for a, b in zip(members, members[1:])
+                for a, b in zip(members, members[1:], strict=False)
             )
             # A bullet holding a nested list cuts off at the inner \item, so
             # its span carries a bare \begin{itemize}; moving it breaks the
@@ -289,6 +289,23 @@ class TexDoc:
             + text
             + self.source[slot.end:slot.outer_end]
         )
+
+    def _reordered_spans(
+        self, edits: Dict[str, str], dropped: Set[str], order: Sequence[str]
+    ) -> List[tuple[int, int, str]]:
+        spans: List[tuple[int, int, str]] = []
+        rank = {sid: i for i, sid in enumerate(order)}
+        for members in self.bullet_groups():
+            kept = sorted(
+                (s for s in members if s.id not in dropped),
+                key=lambda s: (rank.get(s.id, len(rank)), s.outer_start),
+            )
+            # Position i of the entry gets the i-th most relevant bullet;
+            # positions left over once dropped bullets are gone go empty.
+            for i, position in enumerate(members):
+                body = self._slot_body(kept[i], edits) if i < len(kept) else ""
+                spans.append((position.outer_start, position.outer_end, body))
+        return spans
 
     def render(
         self,
@@ -314,20 +331,11 @@ class TexDoc:
         # guarantees the round trip.
         spans: List[tuple[int, int, str]] = []
         grouped: Set[str] = set()
-
         if order is not None:
-            rank = {sid: i for i, sid in enumerate(order)}
-            for members in self.bullet_groups():
-                kept = sorted(
-                    (s for s in members if s.id not in dropped),
-                    key=lambda s: (rank.get(s.id, len(rank)), s.outer_start),
-                )
-                # Position i of the entry gets the i-th most relevant bullet;
-                # positions left over once dropped bullets are gone go empty.
-                for i, position in enumerate(members):
-                    body = self._slot_body(kept[i], edits) if i < len(kept) else ""
-                    spans.append((position.outer_start, position.outer_end, body))
-                    grouped.add(position.id)
+            spans.extend(self._reordered_spans(edits, dropped, order))
+            grouped = {
+                p.id for members in self.bullet_groups() for p in members
+            }
 
         for slot in self.slots:
             if slot.id in grouped:
@@ -342,18 +350,22 @@ class TexDoc:
                 line = self.skills[index]
                 spans.append((line.start, line.end, line.render(perm)))
 
-        pieces: List[str] = []
-        cursor = 0
-        for start, end, text in sorted(spans):
-            if start < cursor:
-                # Overlapping spans would splice the same source twice and
-                # print duplicated text into a resume sent to an employer.
-                raise ValueError(f"overlapping edit spans at offset {start}")
-            pieces.append(self.source[cursor:start])
-            pieces.append(text)
-            cursor = end
-        pieces.append(self.source[cursor:])
-        return "".join(pieces)
+        return _splice_spans(self.source, spans)
+
+
+def _splice_spans(source: str, spans: List[tuple[int, int, str]]) -> str:
+    pieces: List[str] = []
+    cursor = 0
+    for start, end, text in sorted(spans):
+        if start < cursor:
+            # Overlapping spans would splice the same source twice and print
+            # duplicated text into a resume sent to an employer.
+            raise ValueError(f"overlapping edit spans at offset {start}")
+        pieces.append(source[cursor:start])
+        pieces.append(text)
+        cursor = end
+    pieces.append(source[cursor:])
+    return "".join(pieces)
 
 
 def _context_at(pos: int, marks: List[tuple[int, str]], after: int = -1) -> str:
@@ -488,6 +500,57 @@ def body_span(source: str) -> tuple[int, int]:
     return start, (end if end >= 0 else len(source))
 
 
+def _collect_macro_bullets(
+    source: str, in_body, add
+) -> List[tuple[int, int]]:
+    # Macro bullets first. They are more specific than a bare \item, and the
+    # macro expands to one, so claiming their span stops the same bullet being
+    # captured twice.
+    macro_spans: List[tuple[int, int]] = []
+    for m in _MACRO_ITEM_RE.finditer(source):
+        if not in_body(m.start()):
+            continue
+        open_idx = m.end() - 1
+        close_idx = _matching_brace(source, open_idx)
+        if close_idx < 0:
+            continue
+        macro_spans.append((m.start(), close_idx + 1))
+        add("bullet", m.start(), close_idx + 1, open_idx + 1, close_idx)
+    return macro_spans
+
+
+def _collect_plain_bullets(
+    source: str, in_body, macro_spans: List[tuple[int, int]], add
+) -> None:
+    # Plain \item bullets, skipping any span a macro already claimed.
+    for m in _ITEM_RE.finditer(source):
+        if not in_body(m.start()):
+            continue
+        if any(a <= m.start() < b for a, b in macro_spans):
+            continue
+        text_start = m.end()
+        text_end = _body_end(source, text_start)
+        add("bullet", m.start(), text_end, text_start, text_end)
+
+
+def _collect_summaries(source: str, sections, add) -> None:
+    # The prose paragraph under a Summary/Objective/Profile section. Leading
+    # size commands (`\small`, `\vspace{..}`) belong to the layout, not the
+    # sentence — skipping them is what keeps the summary rewritable, and the
+    # summary is where transferable framing is allowed to happen.
+    prose = re.compile(r"(?:\s|\\[A-Za-z@]+\s*(?:\{[^{}]*\})?|%[^\n]*\n)*")
+    for at, title in sections:
+        if not re.match(r"(summary|objective|profile|about)", title, re.I):
+            continue
+        after = source.index("}", at) + 1
+        stop = _body_end(source, after)
+        # No \A here: `pattern.match(s, pos)` already anchors at pos, whereas \A
+        # would anchor to the start of the whole file and never match.
+        lead = prose.match(source, after, stop)
+        text_start = lead.end() if lead else after
+        add("summary", after, stop, text_start, stop)
+
+
 def parse(source: str) -> TexDoc:
     """Locate the editable prose spans in a LaTeX resume."""
     body_start, body_end = body_span(source)
@@ -544,45 +607,9 @@ def parse(source: str) -> TexDoc:
             )
         )
 
-    # Macro bullets first. They are more specific than a bare \item, and the
-    # macro expands to one, so claiming their span stops the same bullet being
-    # captured twice.
-    macro_spans: List[tuple[int, int]] = []
-    for m in _MACRO_ITEM_RE.finditer(source):
-        if not in_body(m.start()):
-            continue
-        open_idx = m.end() - 1
-        close_idx = _matching_brace(source, open_idx)
-        if close_idx < 0:
-            continue
-        macro_spans.append((m.start(), close_idx + 1))
-        add("bullet", m.start(), close_idx + 1, open_idx + 1, close_idx)
-
-    # Plain \item bullets, skipping any span a macro already claimed.
-    for m in _ITEM_RE.finditer(source):
-        if not in_body(m.start()):
-            continue
-        if any(a <= m.start() < b for a, b in macro_spans):
-            continue
-        text_start = m.end()
-        text_end = _body_end(source, text_start)
-        add("bullet", m.start(), text_end, text_start, text_end)
-
-    # The prose paragraph under a Summary/Objective/Profile section. Leading
-    # size commands (`\small`, `\vspace{..}`) belong to the layout, not the
-    # sentence — skipping them is what keeps the summary rewritable, and the
-    # summary is where transferable framing is allowed to happen.
-    for at, title in sections:
-        if not re.match(r"(summary|objective|profile|about)", title, re.I):
-            continue
-        after = source.index("}", at) + 1
-        stop = _body_end(source, after)
-        # No \A here: `pattern.match(s, pos)` already anchors at pos, whereas \A
-        # would anchor to the start of the whole file and never match.
-        prose = re.compile(r"(?:\s|\\[A-Za-z@]+\s*(?:\{[^{}]*\})?|%[^\n]*\n)*")
-        lead = prose.match(source, after, stop)
-        text_start = lead.end() if lead else after
-        add("summary", after, stop, text_start, stop)
+    macro_spans = _collect_macro_bullets(source, in_body, add)
+    _collect_plain_bullets(source, in_body, macro_spans, add)
+    _collect_summaries(source, sections, add)
 
     slots.sort(key=lambda s: s.start)
     for i, slot in enumerate(slots):

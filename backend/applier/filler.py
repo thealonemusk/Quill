@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 from playwright.async_api import FrameLocator, Page, TimeoutError as PlaywrightTimeout
@@ -131,27 +131,18 @@ async def _scope_eval(scope: Page | FrameLocator, expression: str):
     return await scope.locator("body").evaluate(expression)
 
 
-async def dismiss_overlays(page: Page) -> None:
-    for sel in (
-        '#onetrust-accept-btn-handler',
-        'button#onetrust-accept-btn-handler',
-        'button:has-text("Accept All Cookies")',
-        'button:has-text("Accept Cookies")',
-        'button:has-text("Accept All")',
-        '[data-automation-id="legalNoticeAcceptButton"]',
-        '[data-automation-id="wd-LegalNotice-acceptButton"]',
-        'button[data-automation-id="cookieAcceptButton"]',
-        'button[aria-label="Close"]',
-        '[aria-label="close"]',
-        ".osano-cm-accept-all",
-    ):
+async def _click_cookie_selectors(page: Page, selectors: tuple, timeout: int = 1500) -> None:
+    for sel in selectors:
         loc = page.locator(sel)
         try:
             if await loc.count() and await loc.first.is_visible():
-                await loc.first.click(timeout=1500)
+                await loc.first.click(timeout=timeout)
                 await page.wait_for_timeout(300)
         except Exception:
             continue
+
+
+async def _click_cookie_roles(page: Page) -> None:
     for name in COOKIE_NAMES:
         loc = page.get_by_role("button", name=name, exact=False)
         try:
@@ -163,13 +154,29 @@ async def dismiss_overlays(page: Page) -> None:
                 await page.wait_for_timeout(300)
         except Exception:
             continue
-    for sel in ('button[aria-label="Close"]', '[aria-label="close"]', ".osano-cm-accept-all"):
-        loc = page.locator(sel)
-        try:
-            if await loc.count() and await loc.first.is_visible():
-                await loc.first.click(timeout=1200)
-        except Exception:
-            continue
+
+
+async def dismiss_overlays(page: Page) -> None:
+    cookie_selectors = (
+        '#onetrust-accept-btn-handler',
+        'button#onetrust-accept-btn-handler',
+        'button:has-text("Accept All Cookies")',
+        'button:has-text("Accept Cookies")',
+        'button:has-text("Accept All")',
+        '[data-automation-id="legalNoticeAcceptButton"]',
+        '[data-automation-id="wd-LegalNotice-acceptButton"]',
+        'button[data-automation-id="cookieAcceptButton"]',
+        'button[aria-label="Close"]',
+        '[aria-label="close"]',
+        ".osano-cm-accept-all",
+    )
+    await _click_cookie_selectors(page, cookie_selectors)
+    await _click_cookie_roles(page)
+    await _click_cookie_selectors(
+        page,
+        ('button[aria-label="Close"]', '[aria-label="close"]', ".osano-cm-accept-all"),
+        timeout=1200,
+    )
 
 
 async def application_frame(page: Page) -> Page | FrameLocator:
@@ -190,9 +197,10 @@ def _locator(scope: Page | FrameLocator, selector: str):
     return scope.locator(selector)
 
 
-async def upload_resume(scope: Page | FrameLocator, resume: Path, page: Optional[Page] = None) -> bool:
-    # Delete any pre-uploaded Workday resume (e.g. from "Use My Last Application")
-    # before attaching the fresh/tailored one. Skip cover-letter upload items.
+async def _delete_uploaded_resumes(scope: Page | FrameLocator) -> None:
+    # Delete any pre-uploaded Workday resume (e.g. from "Use My Last
+    # Application") before attaching the fresh/tailored one. Skip cover-letter
+    # upload items.
     for _ in range(5):
         del_btns = _locator(
             scope,
@@ -226,22 +234,29 @@ async def upload_resume(scope: Page | FrameLocator, resume: Path, page: Optional
         if not clicked_del:
             break
 
-    # Greenhouse-style Attach button opens a file chooser.
-    host = page or (scope if isinstance(scope, Page) else None)
-    if host is not None:
-        attach = scope.get_by_role("button", name="Attach", exact=False)
-        try:
-            if await attach.count() and await attach.first.is_visible():
-                async with host.expect_file_chooser(timeout=5000) as chooser_info:
-                    await attach.first.click()
-                chooser = await chooser_info.value
-                await chooser.set_files(str(resume))
-                logger.info("Uploaded resume via Attach file chooser")
-                await asyncio.sleep(0.6)
-                return True
-        except Exception as exc:
-            logger.debug(f"Attach chooser upload failed: {exc}")
 
+async def _upload_via_attach(
+    scope: Page | FrameLocator, host: Page | None, resume: Path
+) -> bool:
+    # Greenhouse-style Attach button opens a file chooser.
+    if host is None:
+        return False
+    attach = scope.get_by_role("button", name="Attach", exact=False)
+    try:
+        if await attach.count() and await attach.first.is_visible():
+            async with host.expect_file_chooser(timeout=5000) as chooser_info:
+                await attach.first.click()
+            chooser = await chooser_info.value
+            await chooser.set_files(str(resume))
+            logger.info("Uploaded resume via Attach file chooser")
+            await asyncio.sleep(0.6)
+            return True
+    except Exception as exc:
+        logger.debug(f"Attach chooser upload failed: {exc}")
+    return False
+
+
+async def _upload_via_file_input(scope: Page | FrameLocator, resume: Path) -> bool:
     files = _locator(scope, 'input[type="file"]')
     try:
         count = await files.count()
@@ -269,6 +284,14 @@ async def upload_resume(scope: Page | FrameLocator, resume: Path, page: Optional
         except Exception as exc:
             logger.debug(f"Resume upload failed on input {i}: {exc}")
     return False
+
+
+async def upload_resume(scope: Page | FrameLocator, resume: Path, page: Optional[Page] = None) -> bool:
+    await _delete_uploaded_resumes(scope)
+    host = page or (scope if isinstance(scope, Page) else None)
+    if await _upload_via_attach(scope, host, resume):
+        return True
+    return await _upload_via_file_input(scope, resume)
 
 
 async def _fill_text(scope: Page | FrameLocator, selector: str, value: str) -> bool:
@@ -382,6 +405,69 @@ async def _click_option(scope, choice: str) -> bool:
     return False
 
 
+async def _focus_combobox(loc) -> bool:
+    try:
+        await loc.click(timeout=2500)
+    except Exception:
+        control = loc.locator('xpath=ancestor::*[contains(@class,"select")][1]')
+        if not await control.count():
+            return False
+        await control.first.click(timeout=2500, force=True)
+    await asyncio.sleep(0.25)
+    return True
+
+
+async def _find_combobox_search_box(
+    scope: Page | FrameLocator, loc
+) -> Any:
+    try:
+        tag = (await loc.evaluate("el => el.tagName.toLowerCase()")) or ""
+    except Exception:
+        tag = ""
+    if tag in {"input", "textarea"}:
+        return loc
+    search = scope.locator(SEARCH_BOX_SELECTOR)
+    try:
+        for i in range(min(await search.count(), 8)):
+            box = search.nth(i)
+            if await box.is_visible():
+                return box
+    except Exception:
+        pass
+    return loc
+
+
+async def _try_open_combobox_choice(
+    scope: Page | FrameLocator, selector: str, loc, value: str
+) -> bool:
+    # Try the open list before typing anything.
+    #
+    # Most questions on these forms are yes/no or a short enumeration, where
+    # the answer is already on screen. Typing into a react-select input can
+    # close its own menu, so filtering is a fallback for long lists (a
+    # country dropdown), not the default path.
+    options = await _open_options(scope)
+    choice = pick_option(options, value) if options else None
+    if not (choice and await _click_option(scope, choice)):
+        return False
+    await asyncio.sleep(0.3)
+    if await _committed(scope, selector, choice):
+        return True
+    # A long list only renders the rows near the viewport, so the best visible
+    # option can be the wrong one — "British Indian Ocean Territory" for India,
+    # because "India +91" has not been scrolled into existence yet. Fall
+    # through and filter by typing rather than accept it.
+    logger.debug(
+        f"Combobox {selector}: {choice!r} did not stick, filtering by text instead"
+    )
+    try:
+        await loc.click(timeout=2000)
+        await asyncio.sleep(0.2)
+    except Exception:
+        pass
+    return False
+
+
 async def _fill_combobox(scope: Page | FrameLocator, selector: str, value: str) -> bool:
     """
     Drive a non-native dropdown and confirm the choice actually stuck.
@@ -397,44 +483,11 @@ async def _fill_combobox(scope: Page | FrameLocator, selector: str, value: str) 
     """
     loc = _locator(scope, selector).first
     try:
-        if not await loc.count():
+        if not await loc.count() or not await _focus_combobox(loc):
             return False
-        try:
-            await loc.click(timeout=2500)
-        except Exception:
-            control = loc.locator('xpath=ancestor::*[contains(@class,"select")][1]')
-            if await control.count():
-                await control.first.click(timeout=2500, force=True)
-            else:
-                return False
-        await asyncio.sleep(0.25)
 
-        # Try the open list before typing anything.
-        #
-        # Most questions on these forms are yes/no or a short enumeration, where
-        # the answer is already on screen. Typing into a react-select input can
-        # close its own menu, so filtering is a fallback for long lists (a
-        # country dropdown), not the default path.
-        options = await _open_options(scope)
-        choice = pick_option(options, value) if options else None
-        if choice:
-            if await _click_option(scope, choice):
-                await asyncio.sleep(0.3)
-                if await _committed(scope, selector, choice):
-                    return True
-                # A long list only renders the rows near the viewport, so the
-                # best visible option can be the wrong one — "British Indian
-                # Ocean Territory" for India, because "India +91" has not been
-                # scrolled into existence yet. Fall through and filter by typing
-                # rather than accept it.
-                logger.debug(
-                    f"Combobox {selector}: {choice!r} did not stick, filtering by text instead"
-                )
-                try:
-                    await loc.click(timeout=2000)
-                    await asyncio.sleep(0.2)
-                except Exception:
-                    pass
+        if await _try_open_combobox_choice(scope, selector, loc, value):
+            return True
 
         # Type to filter.
         #
@@ -445,21 +498,7 @@ async def _fill_combobox(scope: Page | FrameLocator, selector: str, value: str) 
         # Hunting for a search box page-wide is wrong and was: every combobox on
         # a Greenhouse form matches the selector, so the text went into a
         # different question's input and closed this dropdown.
-        typed_into = loc
-        try:
-            tag = (await loc.evaluate("el => el.tagName.toLowerCase()")) or ""
-        except Exception:
-            tag = ""
-        if tag not in {"input", "textarea"}:
-            search = scope.locator(SEARCH_BOX_SELECTOR)
-            try:
-                for i in range(min(await search.count(), 8)):
-                    box = search.nth(i)
-                    if await box.is_visible():
-                        typed_into = box
-                        break
-            except Exception:
-                typed_into = loc
+        typed_into = await _find_combobox_search_box(scope, loc)
         try:
             await typed_into.fill(value, timeout=1500)
         except Exception:
@@ -584,14 +623,8 @@ async def _check_if_needed(scope: Page | FrameLocator, selector: str, label: str
         return False
 
 
-async def _choose_radio(scope: Page | FrameLocator, name: str, desired: str, options_hint: str = "") -> bool:
-    if not name:
-        return False
-    radios = _locator(scope, f'input[type="radio"][name="{name}"]')
-    try:
-        count = await radios.count()
-    except Exception:
-        return False
+async def _radio_labels(scope: Page | FrameLocator, radios) -> List[str]:
+    count = await radios.count()
     labels = []
     for i in range(count):
         r = radios.nth(i)
@@ -603,6 +636,17 @@ async def _choose_radio(scope: Page | FrameLocator, name: str, desired: str, opt
             if await lab_loc.count():
                 lab = (await lab_loc.first.inner_text()).strip()
         labels.append(lab or value)
+    return labels
+
+
+async def _choose_radio(scope: Page | FrameLocator, name: str, desired: str, options_hint: str = "") -> bool:
+    if not name:
+        return False
+    radios = _locator(scope, f'input[type="radio"][name="{name}"]')
+    try:
+        labels = await _radio_labels(scope, radios)
+    except Exception:
+        return False
     choice = pick_option(labels, desired)
     if not choice:
         return False
@@ -630,6 +674,77 @@ async def collect_fields(scope: Page | FrameLocator) -> List[Dict[str, Any]]:
         return []
 
 
+def _desired_for_field(profile: ApplicantProfile, field: Dict[str, Any],
+                       label: str, name: str, ftype: str,
+                       job_title: str, company: str) -> str:
+    label_name = (label + " " + name).lower()
+    desired = resolve_value(profile, label, job_title, company)
+    if ftype in {"tel", "phone"} and not desired and "extension" not in label_name:
+        desired = profile.phone_e164() or profile.phone_national()
+    if desired and desired.startswith("+") and "country" in label.lower() and "phone" in label_name:
+        desired = profile.phone_country
+    if ftype not in {"checkbox", "radio"} and "extension" in label.lower() and "phone" in label_name:
+        desired = ""
+    if ftype == "date" and desired and not desired[:1].isdigit():
+        desired = profile.available_date_iso()
+    return desired
+
+
+async def _fill_select_or_widget(
+    scope, field: Dict[str, Any], selector: str, ftype: str, desired: str,
+) -> bool:
+    if field.get("tag") == "select" or ftype == "select-one":
+        return await _select_option(scope, selector, field.get("options") or [], desired)
+    if field.get("role") == "combobox" or "combobox" in (field.get("automation") or "").lower():
+        return await _fill_combobox(scope, selector, desired)
+    return await _fill_text(scope, selector, desired)
+
+
+async def _fill_one_field(
+    scope: Page | FrameLocator, profile: ApplicantProfile, field: Dict[str, Any],
+    job_title: str, company: str, seen_radio: set,
+) -> Tuple[bool, bool, str]:
+    label = field.get("label") or field.get("placeholder") or field.get("name") or ""
+    ftype = field.get("type") or ""
+    name = field.get("name") or ""
+    selector = field.get("selector")
+    required = bool(field.get("required"))
+    if not selector:
+        return False, False, ""
+
+    if is_skip_field(label, name, field.get("autocomplete") or "", field.get("automation") or ""):
+        return False, True, ""
+    if ftype == "file":
+        return False, False, ""
+    current = (field.get("value") or "").strip()
+    if current and ftype not in {"checkbox", "radio"}:
+        return False, False, ""
+
+    desired = _desired_for_field(profile, field, label, name, ftype, job_title, company)
+
+    if ftype == "checkbox":
+        ok = await _check_if_needed(
+            scope, selector, label,
+            desired or ("Yes" if is_consent_label(label) else ""),
+        )
+        return ok, False, ""
+
+    if ftype == "radio":
+        if name in seen_radio:
+            return False, False, ""
+        seen_radio.add(name)
+        if not desired:
+            return False, False, label if required else ""
+        ok = await _choose_radio(scope, name, desired)
+        return ok, False, (label if required and not ok else "")
+
+    if not desired:
+        return False, False, label if required else ""
+
+    ok = await _fill_select_or_widget(scope, field, selector, ftype, desired)
+    return ok, False, (label if required and not ok else "")
+
+
 async def fill_form(
     scope: Page | FrameLocator,
     profile: ApplicantProfile,
@@ -644,70 +759,15 @@ async def fill_form(
     seen_radio = set()
 
     for field in fields:
-        label = field.get("label") or field.get("placeholder") or field.get("name") or ""
-        ftype = field.get("type") or ""
-        name = field.get("name") or ""
-        selector = field.get("selector")
-        if not selector:
-            continue
-        if is_skip_field(label, name, field.get("autocomplete") or "", field.get("automation") or ""):
+        ok, did_skip, missing = await _fill_one_field(
+            scope, profile, field, job_title, company, seen_radio,
+        )
+        if did_skip:
             skipped += 1
-            continue
-        if ftype == "file":
-            continue
-        current = (field.get("value") or "").strip()
-        if current and ftype not in {"checkbox", "radio"}:
-            continue
-
-        desired = resolve_value(profile, label, job_title, company)
-        if ftype in {"tel", "phone"} and not desired and "extension" not in (label + " " + name).lower():
-            desired = profile.phone_e164() or profile.phone_national()
-        if desired and desired.startswith("+") and "country" in label.lower() and "phone" in (label + " " + name).lower():
-            desired = profile.phone_country
-        if ftype not in {"checkbox", "radio"} and "extension" in label.lower() and "phone" in (label + " " + name).lower():
-            desired = ""
-
-        if ftype == "date" and desired and not desired[:1].isdigit():
-            desired = profile.available_date_iso()
-
-        if ftype == "checkbox":
-            ok = await _check_if_needed(scope, selector, label, desired or ("Yes" if is_consent_label(label) else ""))
-            if ok:
-                filled += 1
-            continue
-
-        if ftype == "radio":
-            if name in seen_radio:
-                continue
-            seen_radio.add(name)
-            if not desired:
-                if field.get("required"):
-                    unknown_required.append(label)
-                continue
-            ok = await _choose_radio(scope, name, desired)
-            if ok:
-                filled += 1
-            elif field.get("required"):
-                unknown_required.append(label)
-            continue
-
-        if not desired:
-            if field.get("required"):
-                unknown_required.append(label)
-            continue
-
-        ok = False
-        if field.get("tag") == "select" or ftype == "select-one":
-            ok = await _select_option(scope, selector, field.get("options") or [], desired)
-        elif field.get("role") == "combobox" or "combobox" in (field.get("automation") or "").lower():
-            ok = await _fill_combobox(scope, selector, desired)
-        else:
-            ok = await _fill_text(scope, selector, desired)
-
-        if ok:
+        elif ok:
             filled += 1
-        elif field.get("required"):
-            unknown_required.append(label)
+        if missing:
+            unknown_required.append(missing)
 
     return {
         "filled": filled,

@@ -390,7 +390,7 @@ def test_autofill_resolver(profile: ApplicantProfile) -> None:
     from backend.api.autofill import ScrapedField, _resolve_one
 
     def resolve_field(**kw):
-        defaults = dict(idx="0", selector="#f", tag="input", type="text")
+        defaults = {"idx": "0", "selector": "#f", "tag": "input", "type": "text"}
         defaults.update(kw)
         return _resolve_one(profile, ScrapedField(**defaults), "Software Engineer", "Acme", False)
 

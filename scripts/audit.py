@@ -79,6 +79,32 @@ def check_python() -> None:
         ok("every backend module imports")
 
 
+def _collect_bound_names(tree) -> set:
+    import builtins
+
+    safe = set(dir(builtins)) | {
+        "__file__", "__name__", "__doc__", "__package__", "__spec__",
+        "__builtins__", "__loader__",
+    }
+    bound = set(safe)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            bound.update((a.asname or a.name).split(".")[0] for a in n.names)
+        elif isinstance(n, ast.ImportFrom):
+            bound.update(a.asname or a.name for a in n.names)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(n.name)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            bound.add(n.id)
+        elif isinstance(n, ast.arg):
+            bound.add(n.arg)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            bound.update(n.names)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            bound.add(n.name)
+    return bound
+
+
 def _check_undefined_names(files: list) -> None:
     """
     Names used but never bound — a NameError waiting for the right code path.
@@ -90,34 +116,13 @@ def _check_undefined_names(files: list) -> None:
     turned it into `apply_status="failed"`, and the import check here passed
     the whole time because the module itself imported fine.
     """
-    import builtins
-
-    safe = set(dir(builtins)) | {
-        "__file__", "__name__", "__doc__", "__package__", "__spec__",
-        "__builtins__", "__loader__",
-    }
     found = []
     for f in files:
         try:
             tree = ast.parse(f.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
-        bound = set(safe)
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Import):
-                bound.update((a.asname or a.name).split(".")[0] for a in n.names)
-            elif isinstance(n, ast.ImportFrom):
-                bound.update(a.asname or a.name for a in n.names)
-            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                bound.add(n.name)
-            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-                bound.add(n.id)
-            elif isinstance(n, ast.arg):
-                bound.add(n.arg)
-            elif isinstance(n, (ast.Global, ast.Nonlocal)):
-                bound.update(n.names)
-            elif isinstance(n, ast.ExceptHandler) and n.name:
-                bound.add(n.name)
+        bound = _collect_bound_names(tree)
         for n in ast.walk(tree):
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in bound:
                 found.append(f"{f.relative_to(ROOT)}:{n.lineno} {n.id}")
@@ -398,6 +403,23 @@ def _git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
 
 
+def _scan_file_for_secrets(rel: str, path: pathlib.Path) -> list[str]:
+    if path.suffix.lower() in {".png", ".jpg", ".ico", ".pdf", ".woff", ".woff2"} or not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    leaks = []
+    for name, pattern in SECRET_PATTERNS:
+        if name.startswith("password") and path.suffix.lower() not in CONFIG_SUFFIXES:
+            continue
+        m = pattern.search(text)
+        if m:
+            leaks.append(f"{rel}: {name} ({m.group(0).split('=')[-1].strip()[:3]}…)")
+    return leaks
+
+
 def check_secrets() -> None:
     """
     Asks git, not .gitignore. The old check passed whenever a filename appeared
@@ -420,19 +442,7 @@ def check_secrets() -> None:
 
     leaks = []
     for rel in sorted(tracked):
-        path = ROOT / rel
-        if path.suffix.lower() in {".png", ".jpg", ".ico", ".pdf", ".woff", ".woff2"} or not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for name, pattern in SECRET_PATTERNS:
-            if name.startswith("password") and path.suffix.lower() not in CONFIG_SUFFIXES:
-                continue
-            m = pattern.search(text)
-            if m:
-                leaks.append(f"{rel}: {name} ({m.group(0).split('=')[-1].strip()[:3]}…)")
+        leaks.extend(_scan_file_for_secrets(rel, ROOT / rel))
     if leaks:
         for leak in leaks:
             bad(f"secret-shaped string in a tracked file — {leak}")

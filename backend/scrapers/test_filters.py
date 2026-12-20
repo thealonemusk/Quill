@@ -12,7 +12,6 @@ Run:  python backend/scrapers/test_filters.py
 """
 from __future__ import annotations
 
-import asyncio
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -581,8 +580,8 @@ def test_ledger() -> None:
     check("purge-stale: opened row stays visited", _ledger_status(db, "https://c.example/st"), "visited")
     check("purge-stale: untouched row is expired", _ledger_status(db, "https://c.example/st2"), "expired")
 
-    senior = dict(title="Senior Software Engineer", company="Google", platform="p",
-                  location="Bengaluru", jd_text="")
+    senior = {"title": "Senior Software Engineer", "company": "Google", "platform": "p",
+              "location": "Bengaluru", "jd_text": ""}
     db.add(Job(id="ex1", url="https://d.example/ex1", status="rejected", **senior))
     db.add(Job(id="ex2", url="https://d.example/ex2", status="ignored", **senior))
     db.add(Job(id="ex3", url="https://d.example/ex3", status="discovered", **senior))

@@ -433,6 +433,97 @@ def _fit_to_one_page(
     return audit, dropped, source
 
 
+def _enforce_rewrite_growth(
+    accepted: Dict[str, str], rewrites: Dict[str, str], doc
+) -> List[Dict[str, str]]:
+    rejected: List[Dict[str, str]] = []
+    for slot_id in list(accepted):
+        slot = doc.slot(slot_id)
+        if slot is None:
+            continue
+        limit = max(len(slot.text) * MAX_REWRITE_GROWTH, len(slot.text) + 12)
+        if len(accepted[slot_id]) > limit:
+            rejected.append({
+                "slot": slot_id,
+                "text": accepted.pop(slot_id),
+                "reason": f"longer than allowed ({len(rewrites[slot_id])} chars; limit {int(limit)})",
+            })
+    return rejected
+
+
+def _apply_headline(
+    doc, spec, gate, accepted: Dict[str, str], rejected: List[Dict[str, str]]
+):
+    summary = next((s for s in doc.slots if s.kind == "summary" and s.editable), None)
+    if not summary or summary.id in accepted:
+        return None
+    headline = _headline_edit(doc, spec, summary.text)
+    if not headline:
+        return None
+    text = headline[1] + summary.text[len(headline[0]):]
+    # The options are the author's words, but every sentence reaching
+    # the PDF passes the same gate — there is no second road in.
+    verdict = gate.check(text)
+    if verdict.ok:
+        accepted[summary.id] = text
+        return headline
+    logger.info(f"Guard rejected headline: {verdict.reason()}")
+    rejected.append({"slot": summary.id, "text": text, "reason": verdict.reason()})
+    return None
+
+
+def _reordered_summary(doc, order, dropped) -> List[Dict[str, str]]:
+    reordered = []
+    rank = {sid: i for i, sid in enumerate(order or [s.id for s in doc.slots])}
+    for members in (doc.bullet_groups() if order else []):
+        kept = [s for s in members if s.id not in dropped]
+        first = min(kept, key=lambda s: rank[s.id]) if kept else None
+        if first and first.id != kept[0].id:
+            reordered.append({
+                "entry": first.entry or first.section,
+                "was_first": kept[0].text,
+                "now_first": first.text,
+            })
+    return reordered
+
+
+def _base_text(doc, out_dir, tectonic, master_plain: str) -> str:
+    # The comparison the user actually cares about, measured on extracted PDF
+    # text rather than on the source, because that is what an ATS reads.
+    try:
+        base_edits = {slot.id: slot.text for slot in doc.editable_slots}
+        base_audit = rc.compile_tex(
+            texdoc.harden(doc.render(edits=base_edits)), out_dir / "base.pdf", tectonic=tectonic
+        )
+        return base_audit.text
+    except rc.CompileError:
+        return master_plain
+
+
+def _fit_or_fail(
+    doc, accepted, ranks, staging, tectonic, max_pages, order, skill_order,
+) -> tuple:
+    try:
+        audit, dropped, final_source = _fit_to_one_page(
+            doc, accepted, ranks, staging, tectonic, max_pages,
+            order=order, skill_order=skill_order,
+        )
+        return audit, dropped, final_source, True, order, skill_order
+    except (rc.CompileError, ValueError) as exc:
+        # A reorder only moves whole bullets and whole skill items, so this
+        # should not happen — but a resume shape the parser misjudged must cost
+        # the arrangement, not the whole application.
+        logger.warning(f"Arranged resume failed to compile ({exc}); retrying in source order")
+        try:
+            audit, dropped, final_source = _fit_to_one_page(
+                doc, accepted, ranks, staging, tectonic, max_pages
+            )
+            return audit, dropped, final_source, False, None, {}
+        except (rc.CompileError, ValueError) as exc2:
+            staging.unlink(missing_ok=True)
+            raise rc.CompileError(str(exc2)) from exc2
+
+
 def tailor(
     jd_text: str,
     *,
@@ -487,17 +578,7 @@ def tailor(
     # was where unsupported claims went ("collaborating asynchronously in
     # distributed team environments"), and it pushed the page to two and cost
     # three bullets. Enforced here, it is a gate like the guard.
-    for slot_id in list(accepted):
-        slot = doc.slot(slot_id)
-        if slot is None:
-            continue
-        limit = max(len(slot.text) * MAX_REWRITE_GROWTH, len(slot.text) + 12)
-        if len(accepted[slot_id]) > limit:
-            rejected.append({
-                "slot": slot_id,
-                "text": accepted.pop(slot_id),
-                "reason": f"longer than allowed ({len(rewrites[slot_id])} chars; limit {int(limit)})",
-            })
+    rejected.extend(_enforce_rewrite_growth(accepted, rewrites, doc))
     if rejected:
         for item in rejected:
             logger.info(f"Guard rejected {item['slot']}: {item['reason']}")
@@ -507,21 +588,7 @@ def tailor(
     # Everything below needs no model: it only moves text the author wrote.
     order = _bullet_order(doc, spec)
     skill_order = _skill_order(doc, spec, jd_text)
-    headline = None
-    summary = next((s for s in doc.slots if s.kind == "summary" and s.editable), None)
-    if summary and summary.id not in accepted:
-        headline = _headline_edit(doc, spec, summary.text)
-        if headline:
-            text = headline[1] + summary.text[len(headline[0]):]
-            # The options are the author's words, but every sentence reaching
-            # the PDF passes the same gate — there is no second road in.
-            verdict = gate.check(text)
-            if verdict.ok:
-                accepted[summary.id] = text
-            else:
-                logger.info(f"Guard rejected headline: {verdict.reason()}")
-                rejected.append({"slot": summary.id, "text": text, "reason": verdict.reason()})
-                headline = None
+    headline = _apply_headline(doc, spec, gate, accepted, rejected)
 
     out_dir = output_dir(company or spec.company, job_id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -531,26 +598,12 @@ def tailor(
     # tailored_pdf() would upload it. It only takes that name once finished.
     staging = out_dir / "resume.building.pdf"
 
-    arranged = True
     try:
-        audit, dropped, final_source = _fit_to_one_page(
-            doc, accepted, ranks, staging, tectonic, max_pages,
-            order=order, skill_order=skill_order,
+        audit, dropped, final_source, arranged, order, skill_order = _fit_or_fail(
+            doc, accepted, ranks, staging, tectonic, max_pages, order, skill_order,
         )
     except (rc.CompileError, ValueError) as exc:
-        # A reorder only moves whole bullets and whole skill items, so this
-        # should not happen — but a resume shape the parser misjudged must cost
-        # the arrangement, not the whole application.
-        logger.warning(f"Arranged resume failed to compile ({exc}); retrying in source order")
-        arranged = False
-        order, skill_order = None, {}
-        try:
-            audit, dropped, final_source = _fit_to_one_page(
-                doc, accepted, ranks, staging, tectonic, max_pages
-            )
-        except (rc.CompileError, ValueError) as exc2:
-            staging.unlink(missing_ok=True)
-            return TailorResult(ok=False, error=f"LaTeX failed: {exc2}")
+        return TailorResult(ok=False, error=f"LaTeX failed: {exc}")
     # Out of bullets to trim and still too long: a two-page resume is not a
     # tailored version of a one-page one. Fail, and the default goes out.
     if audit.pages > max_pages:
@@ -567,32 +620,12 @@ def tailor(
 
     tex_path = out_dir / "resume.tex"
     tex_path.write_text(final_source, encoding="utf-8")
-
-    # The comparison the user actually cares about, measured on extracted PDF
-    # text rather than on the source, because that is what an ATS reads.
-    try:
-        base_edits = {slot.id: slot.text for slot in doc.editable_slots}
-        base_audit = rc.compile_tex(
-            texdoc.harden(doc.render(edits=base_edits)), out_dir / "base.pdf", tectonic=tectonic
-        )
-        before_text = base_audit.text
-    except rc.CompileError:
-        before_text = master_plain
+    before_text = _base_text(doc, out_dir, tectonic, master_plain)
 
     glance_before = _first_glance(doc, {}, [], None, {})
     glance_after = _first_glance(doc, accepted, dropped, order, skill_order)
 
-    reordered = []
-    rank = {sid: i for i, sid in enumerate(order or [s.id for s in doc.slots])}
-    for members in (doc.bullet_groups() if order else []):
-        kept = [s for s in members if s.id not in dropped]
-        first = min(kept, key=lambda s: rank[s.id]) if kept else None
-        if first and first.id != kept[0].id:
-            reordered.append({
-                "entry": first.entry or first.section,
-                "was_first": kept[0].text,
-                "now_first": first.text,
-            })
+    reordered = _reordered_summary(doc, order, dropped)
 
     report = {
         "job": spec.as_dict(),

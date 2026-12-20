@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Sequence, Set, Tuple
 
 # Technologies worth matching on. Ordered longest-first at match time so
 # "spring boot" wins over "spring" and "ci/cd" is not split.
@@ -120,7 +120,6 @@ def find_tech(text: str) -> List[str]:
     """Technologies from the vocabulary that genuinely appear in `text`."""
     blob = normalise(text)
     found: List[str] = []
-    claimed = ""
     for term in _VOCAB_BY_LENGTH:
         if contains(blob, term):
             # Skip a term already covered by a longer one ("spring" inside

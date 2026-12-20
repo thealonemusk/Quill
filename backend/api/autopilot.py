@@ -16,7 +16,7 @@ import asyncio
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -24,7 +24,6 @@ from loguru import logger
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from backend.applier.routing import Route
 from backend.autopilot.select import Tier, cap_jobs_per_company, select
 from backend.config import settings
 from backend.db.models import Job, SessionLocal, get_db

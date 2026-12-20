@@ -16,6 +16,7 @@ import requests
 from backend.job_freshness import CAREER_FRESHNESS_HOURS
 from backend.scrapers import http
 from bs4 import BeautifulSoup
+from backend.autopilot.select import Tier, company_tier
 
 from backend.scrapers.filter_utils import (
     ENTRY_TITLE_SIGNALS,
@@ -277,6 +278,43 @@ def _scrape_ashby(company: dict, roles: List[str]) -> List[dict]:
 
 # ─── Lever ──────────────────────────────────────────────────────────────────
 
+def _lever_jd_text(job: dict) -> str:
+    jd_parts = []
+    desc_html = job.get("descriptionPlain") or job.get("description", "")
+    if desc_html:
+        soup = BeautifulSoup(desc_html, "html.parser")
+        jd_parts.append(soup.get_text(separator="\n").strip())
+    for lst in job.get("lists", []):
+        content = lst.get("content", "")
+        if content:
+            soup = BeautifulSoup(content, "html.parser")
+            jd_parts.append(soup.get_text(separator="\n").strip())
+    return "\n\n".join(jd_parts)
+
+
+def _lever_job(company_name: str, job: dict, roles: List[str], loc_filter: List[str]) -> dict | None:
+    title = job.get("text", "")
+    if not _role_matches(title, roles):
+        return None
+    # Lever location can be inside categories or top-level
+    location = job.get("categories", {}).get("location", "") or job.get("workplaceType", "")
+    if not _location_matches(location, loc_filter):
+        return None
+    # Lever uses epoch milliseconds in `createdAt`
+    created_at_ms = job.get("createdAt")
+    if created_at_ms and not _is_fresh(timestamp_ms=created_at_ms):
+        return None
+    return normalize_job({
+        "title": title,
+        "company": company_name,
+        "location": location,
+        "url": job.get("hostedUrl", ""),
+        "jd_text": _lever_jd_text(job),
+        "easy_apply": True,
+        "ats_type": "lever",
+    }, "company_careers")
+
+
 def _scrape_lever(company: dict, roles: List[str]) -> List[dict]:
     """
     Query Lever public API: https://api.lever.co/v0/postings/{id}?mode=json
@@ -300,53 +338,11 @@ def _scrape_lever(company: dict, roles: List[str]) -> List[dict]:
             return []
 
         logger.info(f"Lever {name} ({api_id}): {len(jobs)} total postings")
-
         for job in jobs:
-            title = job.get("text", "")
-            if not _role_matches(title, roles):
-                continue
-
-            # Lever location can be inside categories or top-level
-            location = job.get("categories", {}).get("location", "") or job.get("workplaceType", "")
-            if not _location_matches(location, loc_filter):
-                continue
-
-            # Lever uses epoch milliseconds in `createdAt`
-            created_at_ms = job.get("createdAt")
-            if created_at_ms and not _is_fresh(timestamp_ms=created_at_ms):
-                continue
-
-            job_url = job.get("hostedUrl", "")
-
-            jd_parts = []
-            desc_html = job.get("descriptionPlain") or job.get("description", "")
-            if desc_html:
-                soup = BeautifulSoup(desc_html, "html.parser")
-                jd_parts.append(soup.get_text(separator="\n").strip())
-
-            for lst in job.get("lists", []):
-                content = lst.get("content", "")
-                if content:
-                    soup = BeautifulSoup(content, "html.parser")
-                    jd_parts.append(soup.get_text(separator="\n").strip())
-
-            jd_text = "\n\n".join(jd_parts)
-
-            results.append(normalize_job({
-                "title": title,
-                "company": name,
-                "location": location,
-                "url": job_url,
-                "jd_text": jd_text,
-                "easy_apply": True,
-                "ats_type": "lever",
-            }, "company_careers"))
-
-        filtered = []
-        for job in results:
-            if _passes_career_filters(job):
-                filtered.append(job)
-        results = filtered
+            normalized = _lever_job(name, job, roles, loc_filter)
+            if normalized:
+                results.append(normalized)
+        results = [job for job in results if _passes_career_filters(job)]
 
     except Exception as e:
         logger.warning(f"Lever {name}: {e}")
@@ -424,6 +420,63 @@ def _fetch_workday_job_detail(
         return empty
 
 
+def _fetch_workday_postings(
+    name: str, role: str, url: str, headers: dict
+) -> List[dict]:
+    postings: List[dict] = []
+    for page in range(WORKDAY_MAX_PAGES):
+        payload = {
+            "appliedFacets": {},
+            "limit": WORKDAY_PAGE_SIZE,
+            "offset": page * WORKDAY_PAGE_SIZE,
+            "searchText": role,
+        }
+        resp = http.post(url, headers=headers, json=payload, timeout=15)
+        if resp.status_code != 200:
+            if page == 0:
+                logger.warning(f"Workday {name} ({role}): HTTP {resp.status_code}")
+            break
+        batch = resp.json().get("jobPostings", [])
+        postings.extend(batch)
+        if len(batch) < WORKDAY_PAGE_SIZE:
+            break
+    return postings
+
+
+def _build_workday_job(
+    name: str, working_host: str, tenant: str, api_id: str,
+    posting: dict, loc_filter: List[str], seen_urls: set,
+) -> dict | None:
+    title = posting.get("title", "")
+    location = posting.get("locationsText", "")
+    ambiguous = _location_is_ambiguous(location)
+    india_loc = (not loc_filter) or _location_matches(location, loc_filter)
+    if not india_loc and not (ambiguous and _title_has_entry_signal(title)):
+        return None
+    if not _is_workday_posting_fresh(posting.get("postedOn", "")):
+        return None
+    external_path = posting.get("externalPath", "")
+    if not external_path:
+        return None
+    job_url = f"https://{working_host}/{api_id}{external_path}"
+    if job_url in seen_urls:
+        return None
+    seen_urls.add(job_url)
+    detail = _fetch_workday_job_detail(working_host, tenant, api_id, external_path)
+    location = detail.get("location") or location
+    if loc_filter and not _location_matches(location, loc_filter):
+        return None
+    return normalize_job({
+        "title": title,
+        "company": name,
+        "location": location,
+        "url": job_url,
+        "jd_text": detail.get("jd_text") or "",
+        "easy_apply": False,
+        "ats_type": "workday",
+    }, "company_careers")
+
+
 def _scrape_workday(company: dict, roles: List[str]) -> List[dict]:
     """
     Query Workday public JSON API:
@@ -456,68 +509,16 @@ def _scrape_workday(company: dict, roles: List[str]) -> List[dict]:
     for role in roles:
         try:
             url = f"https://{working_host}/wday/cxs/{tenant}/{api_id}/jobs"
-            postings: List[dict] = []
-            for page in range(WORKDAY_MAX_PAGES):
-                payload = {
-                    "appliedFacets": {},
-                    "limit": WORKDAY_PAGE_SIZE,
-                    "offset": page * WORKDAY_PAGE_SIZE,
-                    "searchText": role,
-                }
-                resp = http.post(url, headers=headers, json=payload, timeout=15)
-                if resp.status_code != 200:
-                    if page == 0:
-                        logger.warning(f"Workday {name} ({role}): HTTP {resp.status_code}")
-                    break
-                batch = resp.json().get("jobPostings", [])
-                postings.extend(batch)
-                if len(batch) < WORKDAY_PAGE_SIZE:
-                    break
-
+            postings = _fetch_workday_postings(name, role, url, headers)
             logger.info(f"Workday {name} ({role}): {len(postings)} postings found")
-
             for posting in postings:
-                title = posting.get("title", "")
-                if not _role_matches(title, [role]):
+                if not _role_matches(posting.get("title", ""), [role]):
                     continue
-
-                location = posting.get("locationsText", "")
-                ambiguous = _location_is_ambiguous(location)
-                india_loc = (not loc_filter) or _location_matches(location, loc_filter)
-                if not india_loc and not (ambiguous and _title_has_entry_signal(title)):
-                    continue
-
-                posted_on = posting.get("postedOn", "")
-                if not _is_workday_posting_fresh(posted_on):
-                    continue
-
-                external_path = posting.get("externalPath", "")
-                if not external_path:
-                    continue
-
-                job_url = f"https://{working_host}/{api_id}{external_path}"
-                if job_url in seen_urls:
-                    continue
-                seen_urls.add(job_url)
-
-                detail = _fetch_workday_job_detail(working_host, tenant, api_id, external_path)
-                location = detail.get("location") or location
-                if loc_filter and not _location_matches(location, loc_filter):
-                    continue
-
-                job_data = normalize_job({
-                    "title": title,
-                    "company": name,
-                    "location": location,
-                    "url": job_url,
-                    "jd_text": detail.get("jd_text") or "",
-                    "easy_apply": False,
-                    "ats_type": "workday",
-                }, "company_careers")
-
-                if _passes_career_filters(job_data):
+                job_data = _build_workday_job(
+                    name, working_host, tenant, api_id, posting, loc_filter, seen_urls,
+                )
+                if job_data and _passes_career_filters(job_data):
                     results.append(job_data)
-
         except Exception as e:
             logger.warning(f"Workday {name} ({role}): {e}")
 
@@ -525,6 +526,44 @@ def _scrape_workday(company: dict, roles: List[str]) -> List[dict]:
 
 
 # ─── Custom HTML Scrape ──────────────────────────────────────────────────────
+
+
+def _custom_job_url(href: str, careers_url: str) -> str:
+    if href.startswith("http"):
+        return href
+    if href.startswith("/"):
+        parsed = urlparse(careers_url)
+        return f"{parsed.scheme}://{parsed.netloc}{href}"
+    return ""
+
+
+def _parse_custom_anchor(
+    name: str, a, roles: List[str], loc_filter: List[str],
+    careers_url: str, seen_urls: set,
+) -> dict | None:
+    text = a.get_text(strip=True)
+    href = a["href"]
+    if not text or not _role_matches(text, roles):
+        return None
+    full_url = _custom_job_url(href, careers_url)
+    if not full_url or full_url in seen_urls:
+        return None
+    seen_urls.add(full_url)
+    location_text = ""
+    parent = a.parent
+    if parent:
+        location_text = parent.get_text(separator=" ").lower()
+    if loc_filter and not _location_matches(location_text, loc_filter):
+        return None
+    return normalize_job({
+        "title": text,
+        "company": name,
+        "location": "",   # hard to extract consistently
+        "url": full_url,
+        "jd_text": "",    # would need another request per job
+        "easy_apply": False,
+        "ats_type": "custom",
+    }, "company_careers")
 
 
 def _scrape_custom(company: dict, roles: List[str]) -> List[dict]:
@@ -547,51 +586,11 @@ def _scrape_custom(company: dict, roles: List[str]) -> List[dict]:
             return []
 
         soup = BeautifulSoup(resp.content, "html.parser")
-        anchors = soup.find_all("a", href=True)
-
         seen_urls: set = set()
-        for a in anchors:
-            text = a.get_text(strip=True)
-            href = a["href"]
-
-            if not text or not _role_matches(text, roles):
-                continue
-
-            if href.startswith("http"):
-                full_url = href
-            elif href.startswith("/"):
-                parsed = urlparse(careers_url)
-                full_url = f"{parsed.scheme}://{parsed.netloc}{href}"
-            else:
-                continue
-
-            if full_url in seen_urls:
-                continue
-            seen_urls.add(full_url)
-
-            location_text = ""
-            parent = a.parent
-            if parent:
-                location_text = parent.get_text(separator=" ").lower()
-
-            if loc_filter and not _location_matches(location_text, loc_filter):
-                continue
-
-            results.append(normalize_job({
-                "title": text,
-                "company": name,
-                "location": "",   # hard to extract consistently
-                "url": full_url,
-                "jd_text": "",    # would need another request per job
-                "easy_apply": False,
-                "ats_type": "custom",
-            }, "company_careers"))
-
-        filtered = []
-        for job in results:
-            if _passes_career_filters(job):
-                filtered.append(job)
-        results = filtered
+        for a in soup.find_all("a", href=True):
+            job = _parse_custom_anchor(name, a, roles, loc_filter, careers_url, seen_urls)
+            if job and _passes_career_filters(job):
+                results.append(job)
 
     except Exception as e:
         logger.warning(f"Custom {name}: {e}")
@@ -618,6 +617,60 @@ def _expanded_search_roles(roles: List[str]) -> List[str]:
     return expanded
 
 
+_SCRAPERS = {
+    "greenhouse": _scrape_greenhouse,
+    "lever": _scrape_lever,
+    "ashby": _scrape_ashby,
+    "workday": _scrape_workday,
+    "custom": _scrape_custom,
+}
+
+
+def _select_career_scraper(company: dict, search_roles: List[str]) -> List[dict]:
+    ctype = company.get("type", "skip")
+    name = company.get("name", "?")
+    if ctype == "skip":
+        return []
+    # Accenture's Workday board answered every role search, and the filter
+    # then dropped each hit. An excluded name never belongs on the board.
+    if company_tier(name) is Tier.EXCLUDED:
+        logger.info(f"Career site skipped {name}: excluded company")
+        return []
+    scraper = _SCRAPERS.get(ctype)
+    if scraper is None:
+        logger.debug(f"Unknown company type '{ctype}' for {name}, skipping.")
+        return []
+    try:
+        return scraper(company, search_roles)
+    except Exception as e:
+        logger.warning(f"Error scraping {name}: {e}")
+        return []
+
+
+async def _scrape_company_task(company: dict, search_roles: List[str], semaphore) -> List[dict]:
+    if should_stop():
+        return []
+    async with semaphore:
+        if should_stop():
+            return []
+        result = await asyncio.to_thread(_select_career_scraper, company, search_roles)
+        await asyncio.sleep(0.3)   # polite delay
+        return result
+
+
+def _dedupe_career_jobs(all_jobs: List[dict], max_jobs: int) -> List[dict]:
+    seen: set = set()
+    deduped: List[dict] = []
+    for job in all_jobs:
+        url = job.get("url", "")
+        if url and url not in seen:
+            seen.add(url)
+            deduped.append(job)
+        if len(deduped) >= max_jobs:
+            break
+    return deduped
+
+
 async def scrape_company_career_jobs(
     roles: List[str] = None,
     max_jobs: int = 500,
@@ -632,8 +685,6 @@ async def scrape_company_career_jobs(
     search_roles = _expanded_search_roles(roles)
     # Famous boards first. A stopped scan should have spent its time on them,
     # not on the long tail of boards that never match.
-    from backend.autopilot.select import Tier, company_tier
-
     company_list = sorted(
         companies or TOP_COMPANIES,
         key=lambda company: int(company_tier(company.get("name") or "")),
@@ -641,50 +692,8 @@ async def scrape_company_career_jobs(
     )
 
     all_jobs: List[dict] = []
-
-    # Dispatch each company scraper in a thread to avoid blocking the event loop
-    async def scrape_one(company: dict) -> List[dict]:
-        ctype = company.get("type", "skip")
-        name = company.get("name", "?")
-        if ctype == "skip":
-            return []
-        # Accenture's Workday board answered every role search, and the filter
-        # then dropped each hit. An excluded name never belongs on the board.
-        if company_tier(name) is Tier.EXCLUDED:
-            logger.info(f"Career site skipped {name}: excluded company")
-            return []
-        try:
-            if ctype == "greenhouse":
-                return await asyncio.to_thread(_scrape_greenhouse, company, search_roles)
-            elif ctype == "lever":
-                return await asyncio.to_thread(_scrape_lever, company, search_roles)
-            elif ctype == "ashby":
-                return await asyncio.to_thread(_scrape_ashby, company, search_roles)
-            elif ctype == "workday":
-                return await asyncio.to_thread(_scrape_workday, company, search_roles)
-            elif ctype == "custom":
-                return await asyncio.to_thread(_scrape_custom, company, search_roles)
-            else:
-                logger.debug(f"Unknown company type '{ctype}' for {name}, skipping.")
-                return []
-        except Exception as e:
-            logger.warning(f"Error scraping {name}: {e}")
-            return []
-
-    # Cap concurrency so a full board list does not hit every host at once.
     semaphore = asyncio.Semaphore(12)
-
-    async def rate_limited_scrape(company: dict) -> List[dict]:
-        if should_stop():
-            return []
-        async with semaphore:
-            if should_stop():
-                return []
-            result = await scrape_one(company)
-            await asyncio.sleep(0.3)   # polite delay
-            return result
-
-    tasks = [rate_limited_scrape(c) for c in company_list]
+    tasks = [_scrape_company_task(c, search_roles, semaphore) for c in company_list]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     for r in results:
@@ -697,15 +706,4 @@ async def scrape_company_career_jobs(
         f"Company careers: found {len(all_jobs)} matching jobs across "
         f"{len([c for c in company_list if c.get('type') != 'skip'])} companies"
     )
-
-    seen: set = set()
-    deduped: List[dict] = []
-    for job in all_jobs:
-        url = job.get("url", "")
-        if url and url not in seen:
-            seen.add(url)
-            deduped.append(job)
-        if len(deduped) >= max_jobs:
-            break
-
-    return deduped
+    return _dedupe_career_jobs(all_jobs, max_jobs)

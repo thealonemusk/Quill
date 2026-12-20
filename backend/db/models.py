@@ -2,7 +2,6 @@ from sqlalchemy import create_engine, Column, String, Integer, Float, Text, Date
 from sqlalchemy import event, inspect
 from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
 from sqlalchemy.sql import func
-from datetime import datetime
 import uuid
 
 from backend.config import settings

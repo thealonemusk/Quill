@@ -253,10 +253,12 @@ def _section_option_key(kind: str, label: str) -> str:
             return "degree"
         if any(x in low for x in ("field of study", "major", "discipline", "speciali")):
             return "major"
-    if kind == "language":
-        if any(x in low for x in ("reading", "speaking", "writing", "comprehension",
-                                  "listening", "overall", "proficiency", "level")):
-            return "language_proficiency"
+    if kind == "language" and any(
+        x in low
+        for x in ("reading", "speaking", "writing", "comprehension",
+                  "listening", "overall", "proficiency", "level")
+    ):
+        return "language_proficiency"
     return ""
 
 
@@ -302,17 +304,135 @@ def _skill_already_present(skill: str, existing: set[str]) -> bool:
     return False
 
 
-def _resolve_one(
-    profile: ApplicantProfile,
-    field: ScrapedField,
-    job_title: str,
-    company: str,
-    overwrite: bool,
-) -> Fill:
-    label = field.label or field.placeholder or field.name or ""
-    ftype = (field.type or field.tag or "").lower()
-    base = {"idx": field.idx, "selector": field.selector, "label": label}
+_PLACEHOLDER_OPTIONS = {
+    "", "-", "--", "select", "select one", "select...", "select an option",
+    "please select", "choose", "choose one",
+}
 
+
+def _is_textual_field(field: ScrapedField, ftype: str) -> bool:
+    return (
+        field.tag in {"input", "textarea"}
+        and ftype not in {"checkbox", "radio", "file", "select-one"}
+        and field.role != "combobox"
+        and not field.options
+    )
+
+
+def _resolve_skills_fill(
+    profile: ApplicantProfile, field: ScrapedField, base: dict, overwrite: bool
+) -> Optional[Fill]:
+    skills = skill_list(profile)
+    if not skills:
+        return None
+    existing = {s.strip().lower() for s in re.split(r"[,;\n]+", field.value or "") if s.strip()}
+    remaining = skills if overwrite else [s for s in skills if not _skill_already_present(s, existing)]
+    if not remaining:
+        return Fill(**base, action="skip", reason="already filled")
+    return Fill(**base, action="multiselect", value=remaining[0], values=remaining,
+                key="skills", confidence="low")
+
+
+def _resolve_section_fill(
+    profile: ApplicantProfile, field: ScrapedField, base: dict, label: str,
+    ftype: str,
+) -> Optional[Fill]:
+    if field.section_kind not in KINDS:
+        return None
+    idx_num = field.section_index or 1
+    desired = section_value(profile, field.section_kind, idx_num, label)
+    key = f"{field.section_kind}[{idx_num}]"
+    if desired:
+        return _emit(field, base, desired, key, ftype,
+                     option_key=_section_option_key(field.section_kind, label))
+    # On entry 1 of a flat form (e.g. standalone "Location" / "Company"),
+    # fall through to the flat resolver if the section entry has no value;
+    # date/current-job fields stay skipped so an active job's "To" stays blank.
+    is_date_or_current = any(
+        w in label.lower() for w in ("from", "to", "start", "end", "month", "year", "currently", "work here")
+    )
+    if idx_num > 1 or is_date_or_current or ftype == "checkbox":
+        return Fill(**base, action="skip", key=key, reason="no value for this entry")
+    return None
+
+
+def _is_phone_field(field: ScrapedField, label: str, key: str, ftype: str) -> bool:
+    return (
+        ftype not in {"checkbox", "radio"}
+        and (
+            ftype in {"tel", "phone"}
+            or key in {"phone", "phone_device_type", "phone_country"}
+            or (not label.strip() and "phone" in (field.name or "").lower())
+        )
+    )
+
+
+def _resolve_checkbox_fill(
+    field: ScrapedField, base: dict, label: str, desired: Optional[str], key: str
+) -> Fill:
+    if field.checked:
+        return Fill(**base, action="skip", reason="already checked")
+    consent = is_consent_label(label)
+    want_yes = (desired or "").strip().lower() in {"yes", "true", "y", "1"} or consent
+    if not want_yes:
+        return Fill(**base, action="skip", reason="no answer")
+    return Fill(**base, action="checkbox", value="Yes", key=key or "consent",
+                confidence="high" if consent else "low")
+
+
+def _resolve_select_fill(
+    field: ScrapedField, base: dict, desired: str, key: str
+) -> Optional[Fill]:
+    if field.tag != "select" and not field.options:
+        return None
+    if key == "how_heard":
+        choice = next(
+            (o for o in field.options if (o or "").strip().lower() not in _PLACEHOLDER_OPTIONS),
+            None,
+        )
+    else:
+        choice = pick_option_for_key(field.options, desired, key)
+    if not choice:
+        return Fill(**base, action="skip", value=desired, options=field.options,
+                    confidence="low", reason="no matching option")
+    return Fill(**base, action="select", value=choice, options=field.options,
+                key=key, confidence="high")
+
+
+def _resolve_prompt_fill(
+    field: ScrapedField, base: dict, desired: str, key: str, ftype: str
+) -> Fill:
+    is_search_prompt = (
+        field.role == "combobox"
+        or field.tag not in {"input", "textarea"}
+        or (field.automation or "").lower() in {"searchbox", "sourceprompt"}
+        or (key == "how_heard" and "search" in (field.placeholder or "").lower())
+    )
+    if is_search_prompt:
+        return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
+                    values=_option_candidates(key, desired), pick_first=(key == "how_heard"))
+    if ftype in TEXTUAL_TYPES or field.tag in {"input", "textarea"}:
+        return Fill(**base, action="text", value=desired, key=key,
+                    confidence="high" if key else "low")
+    return Fill(**base, action="skip", reason=f"unsupported type {ftype}")
+
+
+def _resolve_structural_desired(
+    profile: ApplicantProfile, field: ScrapedField, desired: str, key: str,
+    job_title: str, company: str,
+) -> tuple[str, str]:
+    if not desired and field.name:
+        name_key = STRUCTURAL_NAME_KEYS.get(field.name.strip().lower(), "")
+        if name_key:
+            desired = value_for_key(profile, name_key, job_title, company)
+            key = name_key
+    return desired, key
+
+
+def _resolve_pre_value(
+    profile: ApplicantProfile, field: ScrapedField, base: dict, label: str,
+    ftype: str, overwrite: bool,
+) -> Optional[Fill]:
     if is_skip_field(label, field.name, field.autocomplete, field.automation):
         return Fill(**base, action="skip", reason="honeypot")
 
@@ -324,64 +444,44 @@ def _resolve_one(
     # A skills picker may already hold 1-2 resume-parsed chips; keep adding the
     # remaining profile skills rather than skipping the whole picker as filled.
     if _is_skill_multiselect(field, label):
-        skills = skill_list(profile)
-        if skills:
-            existing = {s.strip().lower() for s in re.split(r"[,;\n]+", field.value or "") if s.strip()}
-            remaining = skills if overwrite else [s for s in skills if not _skill_already_present(s, existing)]
-            if not remaining:
-                return Fill(**base, action="skip", reason="already filled")
-            return Fill(**base, action="multiselect", value=remaining[0], values=remaining,
-                        key="skills", confidence="low")
+        skill_fill = _resolve_skills_fill(profile, field, base, overwrite)
+        if skill_fill:
+            return skill_fill
 
     # Text inputs and textareas are always replaced with the profile's current
     # values (e.g. overwriting stale text from "Use My Last Application"),
     # while dropdowns/selects stay untouched unless overwrite=True.
-    is_textual = (
-        field.tag in {"input", "textarea"}
-        and ftype not in {"checkbox", "radio", "file", "select-one"}
-        and field.role != "combobox"
-        and not field.options
-    )
+    is_textual = _is_textual_field(field, ftype)
     already_set = bool((field.value or "").strip())
     if already_set and not overwrite and ftype != "checkbox" and not is_textual:
         return Fill(**base, action="skip", reason="already filled")
 
     # A field inside a repeating block answers for *that* entry — "Company" in
     # work-experience 2 is the second employer, not the current one.
-    if field.section_kind in KINDS:
-        idx_num = field.section_index or 1
-        desired = section_value(profile, field.section_kind, idx_num, label)
-        key = f"{field.section_kind}[{idx_num}]"
-        if desired:
-            return _emit(field, base, desired, key, ftype,
-                         option_key=_section_option_key(field.section_kind, label))
-        # On entry 1 of a flat form (e.g. standalone "Location" / "Company"),
-        # fall through to the flat resolver if the section entry has no value;
-        # date/current-job fields stay skipped so an active job's "To" stays blank.
-        is_date_or_current = any(
-            w in label.lower() for w in ("from", "to", "start", "end", "month", "year", "currently", "work here")
-        )
-        if idx_num > 1 or is_date_or_current or ftype == "checkbox":
-            return Fill(**base, action="skip", key=key, reason="no value for this entry")
+    return _resolve_section_fill(profile, field, base, label, ftype)
 
-    desired = resolve_value(profile, label, job_title, company)
-    key = match_field_key(label) or ""
 
-    if not desired and field.name:
-        name_key = STRUCTURAL_NAME_KEYS.get(field.name.strip().lower(), "")
-        if name_key:
-            desired = value_for_key(profile, name_key, job_title, company)
-            key = name_key
+def _resolve_one(
+    profile: ApplicantProfile,
+    field: ScrapedField,
+    job_title: str,
+    company: str,
+    overwrite: bool,
+) -> Fill:
+    label = field.label or field.placeholder or field.name or ""
+    ftype = (field.type or field.tag or "").lower()
+    base = {"idx": field.idx, "selector": field.selector, "label": label}
 
-    is_phone_field = (
-        ftype not in {"checkbox", "radio"}
-        and (
-            ftype in {"tel", "phone"}
-            or key in {"phone", "phone_device_type", "phone_country"}
-            or (not label.strip() and "phone" in (field.name or "").lower())
-        )
+    early = _resolve_pre_value(profile, field, base, label, ftype, overwrite)
+    if early is not None:
+        return early
+
+    desired, key = _resolve_structural_desired(
+        profile, field, resolve_value(profile, label, job_title, company),
+        match_field_key(label) or "", job_title, company,
     )
-    if is_phone_field:
+
+    if _is_phone_field(field, label, key, ftype):
         desired = _phone_value(profile, field, desired)
         key = key or "phone"
 
@@ -391,50 +491,16 @@ def _resolve_one(
         desired = profile.available_date_iso()
 
     if ftype == "checkbox":
-        if field.checked:
-            return Fill(**base, action="skip", reason="already checked")
-        consent = is_consent_label(label)
-        want_yes = (desired or "").strip().lower() in {"yes", "true", "y", "1"} or consent
-        if not want_yes:
-            return Fill(**base, action="skip", reason="no answer")
-        return Fill(**base, action="checkbox", value="Yes", key=key or "consent",
-                    confidence="high" if consent else "low")
+        return _resolve_checkbox_fill(field, base, label, desired, key)
 
     if not desired:
         return Fill(**base, action="skip", reason="no match")
 
-    if field.tag == "select" or field.options:
-        if key == "how_heard":
-            choice = next(
-                (o for o in field.options
-                 if (o or "").strip().lower() not in {"", "-", "--", "select", "select one",
-                                                      "select...", "select an option", "please select",
-                                                      "choose", "choose one"}),
-                None,
-            )
-        else:
-            choice = pick_option_for_key(field.options, desired, key)
-        if not choice:
-            return Fill(**base, action="skip", value=desired, options=field.options,
-                        confidence="low", reason="no matching option")
-        return Fill(**base, action="select", value=choice, options=field.options,
-                    key=key, confidence="high")
+    select_fill = _resolve_select_fill(field, base, desired, key)
+    if select_fill:
+        return select_fill
 
-    is_search_prompt = (
-        field.role == "combobox"
-        or field.tag not in {"input", "textarea"}
-        or (field.automation or "").lower() in {"searchbox", "sourceprompt"}
-        or (key == "how_heard" and "search" in (field.placeholder or "").lower())
-    )
-    if is_search_prompt:
-        return Fill(**base, action="combobox", value=desired, key=key, confidence="low",
-                    values=_option_candidates(key, desired), pick_first=(key == "how_heard"))
-
-    if ftype in TEXTUAL_TYPES or field.tag in {"input", "textarea"}:
-        return Fill(**base, action="text", value=desired, key=key,
-                    confidence="high" if key else "low")
-
-    return Fill(**base, action="skip", reason=f"unsupported type {ftype}")
+    return _resolve_prompt_fill(field, base, desired, key, ftype)
 
 
 def _radio_group_key(field: ScrapedField) -> str:
@@ -484,26 +550,42 @@ def _leading_yes_no(text: str) -> str:
     return ""
 
 
+def _radio_yes_no(norm: str) -> str:
+    if norm in _RADIO_YES:
+        return "yes"
+    if norm in _RADIO_NO:
+        return "no"
+    return norm
+
+
+def _radio_polarity_mismatch(text: str, want: str) -> bool:
+    lead = _leading_yes_no(want)
+    if lead and _leading_yes_no(text) != lead:
+        return True
+    return bool(_RADIO_NEGATION.search(text)) != bool(_RADIO_NEGATION.search(want))
+
+
+def _radio_matches_lead(text: str, want: str, lead: str) -> int:
+    if _leading_yes_no(text) != lead:
+        return -1
+    return 1 if want == lead else -2
+
+
 def _radio_rank(label: str, desired: str) -> int:
     """0 exact … 4 whole word inside; -1 when this label is not the answer."""
-    text, want = _radio_norm(label), _radio_norm(desired)
-    if want in _RADIO_YES:
-        want = "yes"
-    elif want in _RADIO_NO:
-        want = "no"
+    text, want = _radio_norm(label), _radio_yes_no(_radio_norm(desired))
     if not text or not want:
         return -1
     if text == want:
         return 0
     lead = _leading_yes_no(want)
     if lead:
-        if _leading_yes_no(text) != lead:
-            return -1
-        if want == lead:
-            return 1
+        lead_rank = _radio_matches_lead(text, want, lead)
+        if lead_rank != -2:
+            return lead_rank
     if any(x in want for x in _RADIO_DECLINE) and any(x in text for x in _RADIO_DECLINE):
         return 1
-    if bool(_RADIO_NEGATION.search(text)) != bool(_RADIO_NEGATION.search(want)):
+    if _radio_polarity_mismatch(text, want):
         return -1
     if _starts_with_word(text, want):
         return 2
@@ -523,6 +605,16 @@ def _best_radio_label(labels: List[str], desired: str) -> Optional[str]:
     return labels[min(ranked)[2]] if ranked else None
 
 
+def _normalise_radio_choice(choice: Optional[str], desired: str, labels: List[str]) -> str:
+    # A radio is only clicked when its own label says the answer. pick_option
+    # returns the sole option of a one-item list whatever was asked, so a
+    # radio the grouping could not pair with its siblings would otherwise be
+    # "answered" Yes to a question whose answer is No.
+    if not choice or not _radio_label_matches(choice, desired):
+        return _best_radio_label(labels, desired) or ""
+    return choice
+
+
 def _resolve_radio_group(
     profile: ApplicantProfile,
     group: List[ScrapedField],
@@ -537,16 +629,10 @@ def _resolve_radio_group(
     if not desired:
         return []
     labels = [f.option_label or f.label or f.value for f in group]
-    choice = pick_option(labels, desired)
-    # A radio is only clicked when its own label says the answer. pick_option
-    # returns the sole option of a one-item list whatever was asked, so a
-    # radio the grouping could not pair with its siblings would otherwise be
-    # "answered" Yes to a question whose answer is No.
-    if not choice or not _radio_label_matches(choice, desired):
-        choice = _best_radio_label(labels, desired)
+    choice = _normalise_radio_choice(pick_option(labels, desired), desired, labels)
     if not choice:
         return []
-    for field, option in zip(group, labels):
+    for field, option in zip(group, labels, strict=True):
         if option == choice:
             return [Fill(
                 idx=field.idx, selector=field.selector, action="radio",

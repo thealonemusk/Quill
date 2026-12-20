@@ -12,9 +12,8 @@ deterministic half rather than failing, so the gap report still works offline.
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List
 
 from loguru import logger
 

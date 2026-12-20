@@ -16,7 +16,6 @@ from backend.scrapers import http
 from backend.scrapers.base import normalize_job
 from backend.scrapers.filter_utils import (
     ENTRY_TITLE_SIGNALS,
-    EUROPE_SEARCH_LOCATIONS,
     passes_hard_filters,
 )
 from backend.scrapers.registry import resolve_discovery_roles, resolve_roles
@@ -264,6 +263,119 @@ def india_company_queries(roles) -> List[tuple]:
     return [(f"{role} {company}", "India") for company in INDIA_COMPANY_SEARCH]
 
 
+def _append_search_batch(
+    batch: List[dict], location: str, seen_urls: Set[str],
+    listings: List[dict], max_jobs: int,
+) -> bool:
+    for item in batch:
+        url = item["url"]
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        preview = {
+            "title": item["title"],
+            "company": item["company"],
+            "location": item["location"] or location,
+            "url": url,
+            "jd_text": "",
+            "platform": "linkedin",
+        }
+        ok, _ = passes_hard_filters(
+            preview, require_jd=False, region=settings.active_region,
+        )
+        if not ok:
+            continue
+        listings.append(preview)
+        if len(listings) >= max_jobs:
+            return True
+    return False
+
+
+def _collect_page_batch(
+    query: str, location: str, start: int, time_filter: str,
+) -> tuple[Optional[List[dict]], bool]:
+    try:
+        batch = _fetch_search_page(query, location, start, time_filter)
+    except http.RateLimited as exc:
+        # LinkedIn has put us in cooldown. Nothing further in this scan will
+        # succeed, and asking anyway only lengthens the block.
+        logger.warning(f"LinkedIn stopped early: {exc}")
+        return None, True
+    except Exception as exc:
+        logger.warning(f"LinkedIn page failed for '{query}' / '{location}' @ {start}: {exc}")
+        return None, False
+    return batch, False
+
+
+def _append_named_batch(
+    batch: List[dict], location: str, seen_urls: Set[str], per_company: dict,
+    listings: List[dict], max_jobs: int, per_company_cap: int, region: str,
+    company_filter,
+) -> bool:
+    for item in batch:
+        url = item["url"]
+        if url in seen_urls:
+            continue
+        company = item.get("company") or ""
+        if company_filter(company):
+            continue
+        key = company.lower()
+        if per_company.get(key, 0) >= per_company_cap:
+            continue
+        seen_urls.add(url)
+        preview = {
+            "title": item["title"],
+            "company": company,
+            "location": item["location"] or location,
+            "url": url,
+            "jd_text": "",
+            "platform": "linkedin",
+        }
+        ok, _ = passes_hard_filters(preview, require_jd=False, region=region)
+        if not ok:
+            continue
+        listings.append(preview)
+        per_company[key] = per_company.get(key, 0) + 1
+        if len(listings) >= max_jobs:
+            return True
+    return False
+
+
+def _scan_query_pages(
+    query: str, location: str, pages: int,
+    seen_urls: Set[str], listings: List[dict], max_jobs: int,
+    stop_state: list[int],
+) -> None:
+    for page in range(pages):
+        if should_stop():
+            stop_state[0] = 1
+            return
+        batch, rate_limited = _collect_page_batch(
+            query, location, page * PAGE_SIZE, LINKEDIN_TIME_FILTER,
+        )
+        if rate_limited:
+            stop_state[0] = 1
+            return
+        if batch is None:
+            # Request failed after retries. Stop paginating this query,
+            # but count it so the scan reports the gap instead of looking
+            # like a clean empty result.
+            stop_state[1] += 1
+            if stop_state[1] >= MAX_FAILED_PAGES:
+                logger.warning(
+                    f"LinkedIn: giving up after {stop_state[1]} failed pages"
+                )
+                stop_state[0] = 1
+            return
+        if not batch:
+            return
+        if _append_search_batch(batch, location, seen_urls, listings, max_jobs):
+            stop_state[0] = 1
+            return
+        if len(batch) < PAGE_SIZE:
+            return
+
+
 def _collect_listings(
     roles: List[str],
     locations: List[str],
@@ -274,79 +386,73 @@ def _collect_listings(
     if seen_urls is None:
         seen_urls = set()
     listings: List[dict] = []
-    failed_pages = 0
+    stop_state = [0, 0]  # [stop_flag, failed_pages]
 
-    for time_filter in [LINKEDIN_TIME_FILTER]:
-        for role in roles:
-            for query in _search_queries(role):
-                for location in locations:
-                    for page in range(pages):
-                        if should_stop():
-                            return listings
-                        start = page * PAGE_SIZE
-                        try:
-                            batch = _fetch_search_page(query, location, start, time_filter)
-                        except http.RateLimited as exc:
-                            # LinkedIn has put us in cooldown. Nothing further
-                            # in this scan will succeed, and asking anyway only
-                            # lengthens the block.
-                            logger.warning(f"LinkedIn stopped early: {exc}")
-                            return listings
-                        except Exception as exc:
-                            logger.warning(
-                                f"LinkedIn page failed for '{query}' / '{location}' @ {start}: {exc}"
-                            )
-                            batch = None
-
-                        if batch is None:
-                            # Request failed after retries. Stop paginating this
-                            # query, but count it so the scan reports the gap
-                            # instead of looking like a clean empty result.
-                            failed_pages += 1
-                            if failed_pages >= MAX_FAILED_PAGES:
-                                logger.warning(
-                                    f"LinkedIn: giving up after {failed_pages} failed pages"
-                                )
-                                return listings
-                            break
-
-                        if not batch:
-                            break
-
-                        for item in batch:
-                            url = item["url"]
-                            if url in seen_urls:
-                                continue
-                            seen_urls.add(url)
-
-                            preview = {
-                                "title": item["title"],
-                                "company": item["company"],
-                                "location": item["location"] or location,
-                                "url": url,
-                                "jd_text": "",
-                                "platform": "linkedin",
-                            }
-                            ok, _ = passes_hard_filters(
-                                preview, require_jd=False, region=settings.active_region,
-                            )
-                            if not ok:
-                                continue
-
-                            listings.append(preview)
-                            if len(listings) >= max_jobs:
-                                return listings
-
-                        if len(batch) < PAGE_SIZE:
-                            break
-
-        if len(listings) >= max_jobs // 2:
+    for role in roles:
+        if stop_state[0] or len(listings) >= max_jobs // 2:
             break
+        for query in _search_queries(role):
+            if stop_state[0]:
+                break
+            for location in locations:
+                _scan_query_pages(
+                    query, location, pages, seen_urls, listings, max_jobs, stop_state,
+                )
+                if stop_state[0]:
+                    break
 
+    if stop_state[1]:
+        logger.warning(
+            f"LinkedIn: {stop_state[1]} search pages failed after retries - "
+            "this scan is missing results"
+        )
+    return listings
+
+
+def _collect_query_batch(
+    keywords: str, location: str,
+) -> tuple[Optional[List[dict]], bool]:
+    """Return (batch, rate_limited)."""
+    try:
+        batch = _fetch_search_page(keywords, location, 0, LINKEDIN_TIME_FILTER)
+    except http.RateLimited as exc:
+        logger.warning(f"LinkedIn stopped early: {exc}")
+        return None, True
+    except Exception as exc:
+        logger.warning(f"LinkedIn page failed for '{keywords}' / '{location}': {exc}")
+        return None, False
+    return batch, False
+
+
+def _collect_named_company_listings(
+    queries, max_jobs: int, per_company_cap: int, region: str,
+    company_filter, label: str,
+) -> List[dict]:
+    listings: List[dict] = []
+    seen_urls: Set[str] = set()
+    per_company: dict = {}
+    failed_pages = 0
+    for keywords, location in queries:
+        if should_stop() or len(listings) >= max_jobs:
+            break
+        batch, rate_limited = _collect_query_batch(keywords, location)
+        if rate_limited:
+            break
+        if batch is None:
+            failed_pages += 1
+            if failed_pages >= MAX_FAILED_PAGES:
+                break
+            continue
+        if not batch:
+            continue
+        if _append_named_batch(
+            batch, location, seen_urls, per_company, listings, max_jobs,
+            per_company_cap, region, company_filter,
+        ):
+            break
     if failed_pages:
         logger.warning(
-            f"LinkedIn: {failed_pages} search pages failed after retries - "
-            "this scan is missing results"
+            f"LinkedIn: {failed_pages} {label} searches failed after retries"
         )
     return listings
 
@@ -355,118 +461,38 @@ def _collect_india_company_listings(roles, max_jobs: int) -> List[dict]:
     """Named companies first. A role-only search is mostly shops nobody wants."""
     from backend.scrapers.filter_utils import india_company_block
 
-    listings: List[dict] = []
-    seen_urls: Set[str] = set()
-    per_company: dict = {}
-    failed_pages = 0
-    for keywords, location in india_company_queries(roles):
-        if should_stop() or len(listings) >= max_jobs:
-            break
-        try:
-            batch = _fetch_search_page(keywords, location, 0, LINKEDIN_TIME_FILTER)
-        except http.RateLimited as exc:
-            logger.warning(f"LinkedIn stopped early: {exc}")
-            break
-        except Exception as exc:
-            logger.warning(f"LinkedIn page failed for '{keywords}' / '{location}': {exc}")
-            failed_pages += 1
-            if failed_pages >= MAX_FAILED_PAGES:
-                break
-            continue
-        if not batch:
-            continue
-        for item in batch:
-            url = item["url"]
-            if url in seen_urls:
-                continue
-            company = item.get("company") or ""
-            if india_company_block(company):
-                continue
-            key = company.lower()
-            if per_company.get(key, 0) >= INDIA_PER_COMPANY:
-                continue
-            seen_urls.add(url)
-            preview = {
-                "title": item["title"],
-                "company": company,
-                "location": item["location"] or location,
-                "url": url,
-                "jd_text": "",
-                "platform": "linkedin",
-            }
-            ok, _ = passes_hard_filters(
-                preview, require_jd=False, region="india",
-            )
-            if not ok:
-                continue
-            listings.append(preview)
-            per_company[key] = per_company.get(key, 0) + 1
-            if len(listings) >= max_jobs:
-                break
-    if failed_pages:
-        logger.warning(
-            f"LinkedIn: {failed_pages} company searches failed after retries"
-        )
-    return listings
+    return _collect_named_company_listings(
+        india_company_queries(roles), max_jobs, INDIA_PER_COMPANY, "india",
+        india_company_block, "company",
+    )
 
 
 def _collect_sponsor_listings(roles, max_jobs: int) -> List[dict]:
     """Search known sponsors. A bare role search was mostly recruiters."""
     from backend.autopilot.select import sponsors_europe_visa
 
-    listings: List[dict] = []
-    seen_urls: Set[str] = set()
-    per_company: dict = {}
-    failed_pages = 0
-    for keywords, location in europe_sponsor_queries(roles):
-        if should_stop() or len(listings) >= max_jobs:
-            break
-        try:
-            batch = _fetch_search_page(keywords, location, 0, LINKEDIN_TIME_FILTER)
-        except http.RateLimited as exc:
-            logger.warning(f"LinkedIn stopped early: {exc}")
-            break
-        except Exception as exc:
-            logger.warning(f"LinkedIn page failed for '{keywords}' / '{location}': {exc}")
-            failed_pages += 1
-            if failed_pages >= MAX_FAILED_PAGES:
-                break
-            continue
-        if not batch:
-            continue
-        for item in batch:
-            url = item["url"]
-            if url in seen_urls:
-                continue
-            company = item.get("company") or ""
-            if not sponsors_europe_visa(company):
-                continue
-            key = company.lower()
-            if per_company.get(key, 0) >= EUROPE_PER_COMPANY:
-                continue
-            seen_urls.add(url)
-            preview = {
-                "title": item["title"],
-                "company": company,
-                "location": item["location"] or location,
-                "url": url,
-                "jd_text": "",
-                "platform": "linkedin",
-            }
-            ok, _ = passes_hard_filters(
-                preview, require_jd=False, region=settings.active_region,
-            )
-            if not ok:
-                continue
-            listings.append(preview)
-            per_company[key] = per_company.get(key, 0) + 1
-            if len(listings) >= max_jobs:
-                break
-    if failed_pages:
-        logger.warning(
-            f"LinkedIn: {failed_pages} sponsor searches failed after retries"
-        )
-    return listings
+    return _collect_named_company_listings(
+        europe_sponsor_queries(roles), max_jobs, EUROPE_PER_COMPANY,
+        settings.active_region, lambda company: not sponsors_europe_visa(company),
+        "sponsor",
+    )
+
+
+def _classify_jd_rejection(reason: str, reasons: Counter) -> None:
+    if "JD missing" in reason:
+        reasons["jd_missing"] += 1
+    elif "more than" in reason:
+        reasons["experience_over_2y"] += 1
+    elif "Unknown company" in reason or reason.startswith("Excluded company"):
+        reasons["company"] += 1
+    elif "excluded" in reason.lower() or "excluded level" in reason.lower():
+        reasons["senior_title"] += 1
+    elif "Frontend" in reason:
+        reasons["frontend"] += 1
+    elif "intern" in reason.lower():
+        reasons["intern"] += 1
+    else:
+        reasons["location_or_other"] += 1
 
 
 def _enrich_listings(listings: List[dict]) -> List[dict]:
@@ -486,7 +512,7 @@ def _enrich_listings(listings: List[dict]) -> List[dict]:
         chunk = listings[start:start + step]
         with ThreadPoolExecutor(max_workers=JD_WORKERS) as pool:
             details = list(pool.map(_scrape_job_detail_bs4, [j["url"] for j in chunk]))
-        for listing, detail in zip(chunk, details):
+        for listing, detail in zip(chunk, details, strict=True):
             job_data = {**listing, **detail, "platform": "linkedin"}
             ok, reason = passes_hard_filters(
                 job_data,
@@ -494,20 +520,7 @@ def _enrich_listings(listings: List[dict]) -> List[dict]:
                 region=settings.active_region,
             )
             if not ok:
-                if "JD missing" in reason:
-                    reasons["jd_missing"] += 1
-                elif "more than" in reason:
-                    reasons["experience_over_2y"] += 1
-                elif "Unknown company" in reason or reason.startswith("Excluded company"):
-                    reasons["company"] += 1
-                elif "excluded" in reason.lower() or "excluded level" in reason.lower():
-                    reasons["senior_title"] += 1
-                elif "Frontend" in reason:
-                    reasons["frontend"] += 1
-                elif "intern" in reason.lower():
-                    reasons["intern"] += 1
-                else:
-                    reasons["location_or_other"] += 1
+                _classify_jd_rejection(reason, reasons)
                 continue
             enriched.append(normalize_job(job_data, "linkedin"))
     if reasons:

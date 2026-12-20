@@ -89,6 +89,91 @@ async def _scroll(page, rounds: int = 3) -> None:
         await page.wait_for_timeout(1800)
 
 
+def _amazon_fetch_payload(
+    role: str, place: str, country: str, offset: int, page_size: int
+) -> Optional[dict]:
+    params = {
+        "base_query": role,
+        "loc_query": place,
+        "country": country,
+        "result_limit": page_size,
+        "offset": offset,
+        "sort": "recent",
+    }
+    try:
+        resp = requests.get(AMAZON_SEARCH, params=params, headers=HEADERS, timeout=TIMEOUT)
+        if resp.status_code != 200:
+            logger.warning(f"Amazon search HTTP {resp.status_code} for {role!r} in {place}")
+            return None
+        return resp.json()
+    except requests.exceptions.ConnectionError as exc:
+        # DNS failure is the host, not this one query. Walking every
+        # role and country turns one outage into a scan that stores nothing.
+        logger.warning(f"Amazon search unreachable: {exc}")
+        raise
+    except Exception as exc:  # noqa: BLE001 - one bad role must not kill the scan
+        logger.warning(f"Amazon search failed for {role!r} in {place}: {exc}")
+        return None
+
+
+def _append_amazon_job(job: dict, roles, seen: set[str], found: List[Dict], max_jobs: int) -> bool:
+    path = job.get("job_path") or ""
+    url = f"{AMAZON_JOB}{path}" if path.startswith("/") else path
+    if not url or url in seen:
+        return False
+    location = job.get("location") or job.get("normalized_location") or ""
+    if not _location_in_region(location):
+        return False
+    seen.add(url)
+    if not _title_ok(job.get("title") or "", roles):
+        return False
+    found.append(normalize_job({
+        "title": job.get("title") or "",
+        "company": "Amazon",
+        "url": url,
+        "location": location,
+        "jd_text": " ".join(filter(None, [
+            job.get("description") or "",
+            job.get("basic_qualifications") or "",
+            job.get("preferred_qualifications") or "",
+        ]))[:20000],
+        "experience_required": job.get("job_schedule_type") or "",
+        "easy_apply": False,
+    }, "bigtech"))
+    return len(found) >= max_jobs
+
+
+def _collect_amazon_role(
+    role: str, place: str, country: str, roles, seen: set[str],
+    found: List[Dict], max_jobs: int, page_size: int,
+) -> bool:
+    """Return True when scanning should stop (connection failure or cap reached)."""
+    offset = 0
+    while len(found) < max_jobs:
+        if should_stop():
+            return True
+        try:
+            payload = _amazon_fetch_payload(role, place, country, offset, page_size)
+        except requests.exceptions.ConnectionError:
+            return True
+        if payload is None:
+            return False
+
+        jobs = payload.get("jobs") or []
+        if not jobs:
+            return False
+
+        for job in jobs:
+            if _append_amazon_job(job, roles, seen, found, max_jobs):
+                return True
+
+        offset += page_size
+        if offset >= int(payload.get("hits") or 0):
+            return False
+        time.sleep(0.4)          # be a polite client
+    return False
+
+
 def scrape_amazon(
     roles: Iterable[str],
     max_jobs: int = 120,
@@ -110,71 +195,64 @@ def scrape_amazon(
         for role in roles:
             if should_stop():
                 return found
-            offset = 0
-            while len(found) < max_jobs:
-                if should_stop():
-                    return found
-                params = {
-                    "base_query": role,
-                    "loc_query": place,
-                    "country": country,
-                    "result_limit": page_size,
-                    "offset": offset,
-                    "sort": "recent",
-                }
-                try:
-                    resp = requests.get(AMAZON_SEARCH, params=params, headers=HEADERS, timeout=TIMEOUT)
-                    if resp.status_code != 200:
-                        logger.warning(f"Amazon search HTTP {resp.status_code} for {role!r} in {place}")
-                        break
-                    payload = resp.json()
-                except requests.exceptions.ConnectionError as exc:
-                    # DNS failure is the host, not this one query. Walking every
-                    # role and country turns one outage into a scan that stores nothing.
-                    logger.warning(f"Amazon search unreachable: {exc}")
-                    return found
-                except Exception as exc:  # noqa: BLE001 - one bad role must not kill the scan
-                    logger.warning(f"Amazon search failed for {role!r} in {place}: {exc}")
-                    break
-
-                jobs = payload.get("jobs") or []
-                if not jobs:
-                    break
-
-                for job in jobs:
-                    path = job.get("job_path") or ""
-                    url = f"{AMAZON_JOB}{path}" if path.startswith("/") else path
-                    if not url or url in seen:
-                        continue
-                    location = job.get("location") or job.get("normalized_location") or ""
-                    if not _location_in_region(location):
-                        continue
-                    seen.add(url)
-                    if not _title_ok(job.get("title") or "", roles):
-                        continue
-                    found.append(normalize_job({
-                        "title": job.get("title") or "",
-                        "company": "Amazon",
-                        "url": url,
-                        "location": location,
-                        "jd_text": " ".join(filter(None, [
-                            job.get("description") or "",
-                            job.get("basic_qualifications") or "",
-                            job.get("preferred_qualifications") or "",
-                        ]))[:20000],
-                        "experience_required": job.get("job_schedule_type") or "",
-                        "easy_apply": False,
-                    }, "bigtech"))
-                    if len(found) >= max_jobs:
-                        break
-
-                offset += page_size
-                if offset >= int(payload.get("hits") or 0):
-                    break
-                time.sleep(0.4)          # be a polite client
+            if _collect_amazon_role(role, place, country, roles, seen, found, max_jobs, page_size):
+                return found
 
     logger.info(f"Amazon: {len(found)} roles")
     return found
+
+
+def _bigtech_job(company: str, title: str, url: str, location: str) -> Dict:
+    return normalize_job({
+        "title": title,
+        "company": company,
+        "url": url,
+        "location": location,
+        "jd_text": "",
+        "easy_apply": False,
+    }, "bigtech")
+
+
+def _append_browser_cards(
+    cards: list, roles, place: str, company: str, found: List[Dict], max_jobs: int,
+) -> bool:
+    for card in cards:
+        if not _location_in_region(card.get("location", "")):
+            continue
+        if not _title_ok(card["title"], roles):
+            continue
+        found.append(_bigtech_job(
+            company, card["title"], card["href"], card.get("location") or place,
+        ))
+        if len(found) >= max_jobs:
+            return True
+    return False
+
+
+async def _run_browser_search(
+    roles, place: str, company: str, search_url_fn, card_script: str,
+    found: List[Dict], max_jobs: int, headless: bool,
+) -> None:
+    from playwright.async_api import async_playwright
+
+    from backend.scrapers.base import create_browser_context
+
+    try:
+        async with async_playwright() as pw:
+            _browser, ctx = await create_browser_context(pw, headless=headless)
+            page = await ctx.new_page()
+            for role in roles:
+                if should_stop() or len(found) >= max_jobs:
+                    break
+                url = search_url_fn(role, place)
+                await page.goto(url, wait_until="networkidle", timeout=70000)
+                await page.wait_for_timeout(9000)
+                await _scroll(page)
+                cards = await page.evaluate(card_script)
+                if _append_browser_cards(cards, roles, place, company, found, max_jobs):
+                    break
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"{company} scrape failed: {exc}")
 
 
 async def scrape_microsoft(
@@ -187,61 +265,28 @@ async def scrape_microsoft(
     handshake from this machine, and jobs.careers.microsoft.com serves a
     JavaScript shell, so the listing has to be rendered.
     """
-    from playwright.async_api import async_playwright
-
-    from backend.scrapers.base import create_browser_context
-
+    script = """() => Array.from(document.querySelectorAll('a[href*="/careers/job/"]'))
+        .map(a => {
+          const lines = a.innerText.split('\\n').map(s => s.trim()).filter(Boolean);
+          return {title: lines[0] || '', location: lines[1] || '', href: a.href};
+        }).filter(x => x.title && x.href)"""
     found: List[Dict] = []
-    try:
-        async with async_playwright() as pw:
-            browser, ctx = await create_browser_context(pw, headless=headless)
-            page = await ctx.new_page()
-            for place, _country in _search_places():
-                if should_stop():
-                    break
-                for role in roles:
-                    if should_stop() or len(found) >= max_jobs:
-                        break
-                    url = (
-                        "https://jobs.careers.microsoft.com/global/en/search"
-                        f"?q={requests.utils.quote(role)}&lc={requests.utils.quote(place)}"
-                    )
-                    await page.goto(url, wait_until="networkidle", timeout=70000)
-                    await page.wait_for_timeout(9000)          # heavy SPA
-                    await _scroll(page)
-                    # Result cards are anchors to apply.careers.microsoft.com; the
-                    # title and location are the first two lines of the card text.
-                    cards = await page.evaluate(
-                        """() => Array.from(document.querySelectorAll('a[href*="/careers/job/"]'))
-                            .map(a => {
-                              const lines = a.innerText.split('\\n').map(s => s.trim()).filter(Boolean);
-                              return {title: lines[0] || '', location: lines[1] || '', href: a.href};
-                            }).filter(x => x.title && x.href)"""
-                    )
-                    for card in cards:
-                        # The lc= parameter does not reliably filter, so the location
-                        # is checked here rather than trusted from the query.
-                        if not _location_in_region(card.get("location", "")):
-                            continue
-                        if not _title_ok(card["title"], roles):
-                            continue
-                        found.append(normalize_job({
-                            "title": card["title"],
-                            "company": "Microsoft",
-                            "url": card["href"],
-                            "location": card.get("location") or place,
-                            "jd_text": "",
-                            "easy_apply": False,
-                        }, "bigtech"))
-                        if len(found) >= max_jobs:
-                            break
-                    if len(found) >= max_jobs:
-                        break
-                if len(found) >= max_jobs:
-                    break
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"Microsoft scrape failed: {exc}")
-
+    for place, _country in _search_places():
+        if should_stop():
+            break
+        await _run_browser_search(
+            roles,
+            place,
+            "Microsoft",
+            lambda role, loc: (
+                "https://jobs.careers.microsoft.com/global/en/search"
+                f"?q={requests.utils.quote(role)}&lc={requests.utils.quote(loc)}"
+            ),
+            script,
+            found,
+            max_jobs,
+            headless,
+        )
     logger.info(f"Microsoft: {len(found)} roles")
     return found
 
@@ -250,10 +295,6 @@ async def scrape_google(
     roles: Iterable[str], max_jobs: int = 60, headless: bool = False
 ) -> List[Dict]:
     """Google careers, driven through a browser — the public API was retired."""
-    from playwright.async_api import async_playwright
-
-    from backend.scrapers.base import create_browser_context
-
     # Same names the allow-list accepts. A second, shorter regex dropped cities
     # the filter would have kept, so the card scan never saw them.
     if settings.active_region == "europe":
@@ -278,45 +319,22 @@ async def scrape_google(
             }}).filter(x => x.title && x.href)"""
 
     found: List[Dict] = []
-    try:
-        async with async_playwright() as pw:
-            browser, ctx = await create_browser_context(pw, headless=headless)
-            page = await ctx.new_page()
-            for place, _country in _search_places():
-                if should_stop():
-                    break
-                for role in roles:
-                    if should_stop() or len(found) >= max_jobs:
-                        break
-                    url = (
-                        "https://www.google.com/about/careers/applications/jobs/results/"
-                        f"?q={requests.utils.quote(role)}&location={requests.utils.quote(place)}"
-                    )
-                    await page.goto(url, wait_until="networkidle", timeout=70000)
-                    await page.wait_for_timeout(9000)
-                    await _scroll(page)
-                    cards = await page.evaluate(script)
-                    for card in cards:
-                        if not _location_in_region(card.get("location", "")):
-                            continue
-                        if not _title_ok(card["title"], roles):
-                            continue
-                        found.append(normalize_job({
-                            "title": card["title"],
-                            "company": "Google",
-                            "url": card["href"],
-                            "location": card.get("location") or place,
-                            "jd_text": "",
-                            "easy_apply": False,
-                        }, "bigtech"))
-                        if len(found) >= max_jobs:
-                            break
-                    if len(found) >= max_jobs:
-                        break
-                if len(found) >= max_jobs:
-                    break
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"Google scrape failed: {exc}")
+    for place, _country in _search_places():
+        if should_stop():
+            break
+        await _run_browser_search(
+            roles,
+            place,
+            "Google",
+            lambda role, loc: (
+                "https://www.google.com/about/careers/applications/jobs/results/"
+                f"?q={requests.utils.quote(role)}&location={requests.utils.quote(loc)}"
+            ),
+            script,
+            found,
+            max_jobs,
+            headless,
+        )
 
     logger.info(f"Google: {len(found)} roles")
     return found

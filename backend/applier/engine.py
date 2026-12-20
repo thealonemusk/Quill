@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
 from playwright.async_api import async_playwright
@@ -162,6 +162,107 @@ async def apply_one_job(
         APPLY_REGION.reset(region_token)
 
 
+def _plan_apply_jobs(
+    db, jobs: List[Job], summary: Dict
+) -> Tuple[List[Job], Dict[str, Routing]]:
+    plan: Dict[str, Routing] = {}
+    auto_jobs: List[Job] = []
+    for job in jobs:
+        routing = route_job(job)
+        plan[job.id] = routing
+        job.apply_error = ""
+        if not job.ats_type:
+            job.ats_type = routing.ats or detect_ats(job.url)
+        if routing.is_auto:
+            job.apply_status = "queued"
+            auto_jobs.append(job)
+        else:
+            # Not a failure — work for the review queue, applied through the
+            # extension. Recorded so the dashboard can list it.
+            job.apply_status = "manual_queue"
+            job.apply_error = routing.reason
+            summary["manual_queue"] = summary.get("manual_queue", 0) + 1
+            summary["results"].append({
+                "job_id": job.id,
+                "title": job.title,
+                "company": job.company,
+                "status": "manual_queue",
+                "message": routing.reason,
+                "ats": routing.ats,
+                "apply_url": routing.apply_url,
+            })
+    db.commit()
+    return auto_jobs, plan
+
+
+async def _close_context(context, browser) -> None:
+    try:
+        await context.close()
+    except Exception:
+        pass
+    if browser:
+        try:
+            await browser.close()
+        except Exception:
+            pass
+
+
+async def _process_queued_jobs(
+    db, context, jobs: List[Job], plan: Dict[str, Routing],
+    profile: ApplicantProfile, resume, auto_submit: bool, summary: Dict,
+) -> Dict:
+    for i, job in enumerate(jobs):
+        if should_stop():
+            _skip_unfinished(db, jobs, summary)
+            return summary
+        fresh = db.query(Job).filter(Job.id == job.id).first()
+        if not fresh:
+            continue
+        fresh.apply_status = "applying"
+        db.commit()
+
+        # The job's tailored PDF when one exists, else the default.
+        job_resume = tailored_upload(fresh.id, resume.name) or resume
+        logger.info(
+            f"Resume for {fresh.company}: "
+            f"{'tailored ' if job_resume != resume else 'default '}{job_resume}"
+        )
+        sends.record(db, fresh.id, job_resume, channel="headless",
+                     tailored=job_resume != resume)
+
+        page = await _reuse_page(context)
+        result = await apply_one_job(
+            page, fresh, profile, job_resume, auto_submit,
+            apply_url=plan[fresh.id].apply_url,
+        )
+        await _close_extra_pages(context, page)
+
+        _record_result(db, fresh, result)
+        bucket = result.get("status") or "failed"
+        summary[bucket] = summary.get(bucket, 0) + 1
+        summary["results"].append({
+            "job_id": fresh.id,
+            "title": fresh.title,
+            "company": fresh.company,
+            "status": bucket,
+            "message": result.get("message", ""),
+            "ats": result.get("ats", ""),
+        })
+        logger.info(
+            f"Apply {i + 1}/{len(jobs)} {fresh.title} @ {fresh.company}: {bucket}"
+        )
+        if should_stop():
+            _skip_unfinished(db, jobs, summary)
+            return summary
+        if i < len(jobs) - 1:
+            for _ in range(DELAY_BETWEEN_JOBS_SEC):
+                if should_stop():
+                    _skip_unfinished(db, jobs, summary)
+                    return summary
+                await asyncio.sleep(1)
+    return summary
+
+
 async def run_apply_pipeline(
     job_ids: Optional[List[str]] = None,
     auto_submit: bool = False,
@@ -199,33 +300,7 @@ async def run_apply_pipeline(
         # Decide per job who applies — the bot or the human — before opening a
         # browser. Previously every job was assumed to be a LinkedIn job, so a
         # batch of Greenhouse forms stalled on a LinkedIn login it never needed.
-        plan: Dict[str, Routing] = {}
-        auto_jobs: List[Job] = []
-        for job in jobs:
-            routing = route_job(job)
-            plan[job.id] = routing
-            job.apply_error = ""
-            if not job.ats_type:
-                job.ats_type = routing.ats or detect_ats(job.url)
-            if routing.is_auto:
-                job.apply_status = "queued"
-                auto_jobs.append(job)
-            else:
-                # Not a failure — work for the review queue, applied through the
-                # extension. Recorded so the dashboard can list it.
-                job.apply_status = "manual_queue"
-                job.apply_error = routing.reason
-                summary["manual_queue"] = summary.get("manual_queue", 0) + 1
-                summary["results"].append({
-                    "job_id": job.id,
-                    "title": job.title,
-                    "company": job.company,
-                    "status": "manual_queue",
-                    "message": routing.reason,
-                    "ats": routing.ats,
-                    "apply_url": routing.apply_url,
-                })
-        db.commit()
+        auto_jobs, plan = _plan_apply_jobs(db, jobs, summary)
 
         if not auto_jobs:
             summary["message"] = (
@@ -239,12 +314,11 @@ async def run_apply_pipeline(
         async with async_playwright() as playwright:
             browser, context = await create_browser_context(playwright, headless=headless)
             _active_context = context
-            page = await _reuse_page(context)
             try:
                 if should_stop():
                     _skip_unfinished(db, jobs, summary)
                     return summary
-                resume = await ensure_resume_pdf(page, profile)
+                resume = await ensure_resume_pdf(page := await _reuse_page(context), profile)
                 if not resume:
                     return {**summary, "error": "Could not create or find a resume PDF"}
                 if should_stop():
@@ -254,75 +328,18 @@ async def run_apply_pipeline(
                 # Only sign in to LinkedIn if something in this batch is
                 # actually hosted there. A Greenhouse-only run must never be
                 # blocked by an unrelated login.
-                if needs_linkedin([plan[j.id] for j in jobs]):
-                    if not await ensure_linkedin_session(page):
-                        return {
-                            **summary,
-                            "error": "LinkedIn not signed in. Use the Quill Chrome window, then retry.",
-                        }
+                if needs_linkedin([plan[j.id] for j in jobs]) and not await ensure_linkedin_session(page):
+                    return {
+                        **summary,
+                        "error": "LinkedIn not signed in. Use the Quill Chrome window, then retry.",
+                    }
 
-                for i, job in enumerate(jobs):
-                    if should_stop():
-                        _skip_unfinished(db, jobs, summary)
-                        return summary
-                    fresh = db.query(Job).filter(Job.id == job.id).first()
-                    if not fresh:
-                        continue
-                    fresh.apply_status = "applying"
-                    db.commit()
-
-                    # The job's tailored PDF when one exists, else the default.
-                    job_resume = tailored_upload(fresh.id, resume.name) or resume
-                    logger.info(
-                        f"Resume for {fresh.company}: "
-                        f"{'tailored ' if job_resume != resume else 'default '}{job_resume}"
-                    )
-                    sends.record(db, fresh.id, job_resume, channel="headless",
-                                 tailored=job_resume != resume)
-
-                    page = await _reuse_page(context)
-                    result = await apply_one_job(
-                        page, fresh, profile, job_resume, auto_submit,
-                        apply_url=plan[fresh.id].apply_url,
-                    )
-                    await _close_extra_pages(context, page)
-
-                    _record_result(db, fresh, result)
-                    bucket = result.get("status") or "failed"
-                    if bucket not in summary:
-                        summary[bucket] = 0
-                    summary[bucket] = summary.get(bucket, 0) + 1
-                    summary["results"].append({
-                        "job_id": fresh.id,
-                        "title": fresh.title,
-                        "company": fresh.company,
-                        "status": bucket,
-                        "message": result.get("message", ""),
-                        "ats": result.get("ats", ""),
-                    })
-                    logger.info(
-                        f"Apply {i + 1}/{len(jobs)} {fresh.title} @ {fresh.company}: {bucket}"
-                    )
-                    if should_stop():
-                        _skip_unfinished(db, jobs, summary)
-                        return summary
-                    if i < len(jobs) - 1:
-                        for _ in range(DELAY_BETWEEN_JOBS_SEC):
-                            if should_stop():
-                                _skip_unfinished(db, jobs, summary)
-                                return summary
-                            await asyncio.sleep(1)
+                return await _process_queued_jobs(
+                    db, context, jobs, plan, profile, resume, auto_submit, summary
+                )
             finally:
                 _active_context = None
-                try:
-                    await context.close()
-                except Exception:
-                    pass
-                if browser:
-                    try:
-                        await browser.close()
-                    except Exception:
-                        pass
+                await _close_context(context, browser)
     finally:
         db.close()
 
