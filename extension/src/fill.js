@@ -2347,6 +2347,310 @@
     document.querySelectorAll("[data-ta-picker]").forEach((n) => n.remove());
   };
 
+  // ── Auto-next-page readiness & safe Next button finder ─────────────────────
+  //
+  // Quill NEVER submits an application. `findNextButton` mirrors the backend's
+  // `reads_as_submit` + `is_submit_control` rules and adds final-step/review
+  // guards so auto-advance can only move between intermediate wizard steps.
+
+  const SUBMIT_WORDS_RE =
+    /\b(submit|send(\s+(my|your))?\s+application|finish(\s+(my|your))?\s+application|complete(\s+(my|your))?\s+application|review\s*(and|&)\s*submit|apply(\s+now)?|confirm\s*(and|&)\s*submit)\b|submit[-_]?button|pagefootersubmitbutton/i;
+  const NEXT_LABEL_RE =
+    /^(save\s*(and|&)\s*(continue|next)|next(\s*(step|page))?|continue(\s+to\s+next(\s*(step|page))?)?)$/i;
+  const FINAL_STEP_RE = /\b(review|submit|confirm|final|summary)\b/i;
+  const PLACEHOLDER_VAL_RE =
+    /^(select(\s+(one|an option))?|please select|choose(\s+one)?|none|-|--)$/i;
+
+  function inWidget(el) {
+    return Boolean(el && el.closest && el.closest("#Quill-widget-host"));
+  }
+
+  function controlText(el) {
+    return [
+      el.innerText || "",
+      el.value || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("data-automation-id") || "",
+    ]
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function labelText(el) {
+    return norm(el.innerText || el.value || el.getAttribute("aria-label") || "");
+  }
+
+  function isUnsafeSubmitControl(el) {
+    const auto = (el.getAttribute("data-automation-id") || "").toLowerCase();
+    // Workday renders its footer button as type="submit" on every wizard step;
+    // the Review step uses Submit text / pageFooterSubmitButton which the text
+    // checks already refuse.
+    if (auto === "bottom-navigation-next-button" || auto === "pagefooternextbutton") {
+      return false;
+    }
+    const tag = (el.tagName || "").toLowerCase();
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    const submits =
+      tag === "input"
+        ? type === "submit" || type === "image"
+        : tag === "button"
+        ? type === "submit" || (type === "" && !!el.form)
+        : false;
+    if (!submits || !el.form) return false;
+    return !!el.form.querySelector('input[type="file"], input[type="email"], textarea');
+  }
+
+  function fieldLabelForBlocker(el) {
+    if (el.labels && el.labels.length) {
+      const t = norm(el.labels[0].innerText || "");
+      if (t) return t;
+    }
+    const aria = norm(el.getAttribute("aria-label") || "");
+    if (aria) return aria;
+    const ff = el.closest && el.closest('[data-automation-id^="formField-"]');
+    if (ff) {
+      const lbl = ff.querySelector("label, legend");
+      if (lbl) {
+        const t = norm(lbl.innerText || "");
+        if (t) return t;
+      }
+    }
+    return norm(el.name || el.id || "required field");
+  }
+
+  function leafFormFieldRequired(el) {
+    const ff = el.closest && el.closest('[data-automation-id^="formField-"]');
+    if (!ff || ff.querySelector('[data-automation-id^="formField-"]')) return false;
+    const lbl = ff.querySelector("label, legend");
+    if (!lbl) return false;
+    if (lbl.getAttribute("aria-required") === "true") return true;
+    const txt = (lbl.innerText || "").trim();
+    return /\*\s*$/.test(txt) || Boolean(lbl.querySelector("abbr"));
+  }
+
+  /**
+   * Check the live DOM for anything that must block auto-advancing: visible
+   * validation error messages, `[aria-invalid="true"]` fields, or visible
+   * required controls that are still empty.
+   */
+  TA.pageBlockers = function pageBlockers() {
+    const reasons = [];
+
+    const errNodes = document.querySelectorAll(
+      '[data-automation-id="errorMessage"], [data-automation-id="formFieldError"], ' +
+        '[data-automation-id="validationError"], [data-automation-id="errorBanner"], ' +
+        ".field-error, .error-message"
+    );
+    for (const node of errNodes) {
+      if (inWidget(node) || !isVisible(node)) continue;
+      const txt = (node.innerText || "").replace(/\s+/g, " ").trim();
+      if (txt) reasons.push(txt.slice(0, 80));
+    }
+
+    for (const alert of document.querySelectorAll('[role="alert"]')) {
+      if (inWidget(alert) || !isVisible(alert)) continue;
+      const txt = (alert.innerText || "").replace(/\s+/g, " ").trim();
+      if (
+        txt &&
+        /\b(error|required|invalid|must|please\s+(enter|select|provide|complete|fix)|missing|fix|cannot|unable|failed|incomplete)\b/i.test(
+          txt
+        )
+      ) {
+        reasons.push(txt.slice(0, 80));
+      }
+    }
+
+    for (const inv of document.querySelectorAll('[aria-invalid="true"]')) {
+      if (inWidget(inv) || !isVisible(inv)) continue;
+      reasons.push(`invalid: ${fieldLabelForBlocker(inv)}`);
+    }
+
+    const seenMs = new Set();
+    const seenRadio = new Set();
+    const controls = document.querySelectorAll(
+      'input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"]'
+    );
+    for (const el of controls) {
+      if (inWidget(el) || !isVisible(el) || el.disabled) continue;
+      if ((el.getAttribute("aria-disabled") || "").toLowerCase() === "true") continue;
+      const tag = (el.tagName || "").toLowerCase();
+      const type = (el.type || "").toLowerCase();
+      if (tag === "input" && ["hidden", "submit", "button", "reset", "image"].includes(type)) {
+        continue;
+      }
+
+      const ms = el.closest && el.closest('[data-automation-id="multiSelectContainer"]');
+      if (ms) {
+        if (seenMs.has(ms)) continue;
+        seenMs.add(ms);
+        const req =
+          el.required ||
+          el.getAttribute("aria-required") === "true" ||
+          ms.getAttribute("aria-required") === "true" ||
+          leafFormFieldRequired(ms);
+        if (!req) continue;
+        const hasChips = workdayChips(ms) > 0;
+        const hasList = Boolean(ms.querySelector('[data-automation-id="selectedItemList"]'));
+        const shown = shownIn(ms);
+        const filled = hasChips || (!hasList && !!shown && !PLACEHOLDER_VAL_RE.test(shown));
+        if (!filled) reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        continue;
+      }
+
+      const req =
+        el.required ||
+        el.getAttribute("aria-required") === "true" ||
+        leafFormFieldRequired(el);
+      if (!req) continue;
+
+      if (tag === "input" && type === "radio") {
+        const groupKey =
+          el.name ||
+          (el.closest('fieldset, [role="radiogroup"]') &&
+            `rg:${fieldLabelForBlocker(el)}`) ||
+          `id:${el.id}`;
+        if (seenRadio.has(groupKey)) continue;
+        seenRadio.add(groupKey);
+        const scope =
+          el.name && el.form
+            ? el.form.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)
+            : el.name
+            ? document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)
+            : (el.closest('fieldset, [role="radiogroup"]') || document).querySelectorAll(
+                'input[type="radio"]'
+              );
+        const anyChecked = [...scope].some(
+          (r) => r.checked || r.getAttribute("aria-checked") === "true"
+        );
+        if (!anyChecked) reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        continue;
+      }
+
+      if (tag === "input" && type === "checkbox") {
+        if (!el.checked && el.getAttribute("aria-checked") !== "true") {
+          reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        }
+        continue;
+      }
+
+      if (tag === "input" && type === "file") {
+        const hasFile =
+          (el.files && el.files.length > 0) ||
+          Boolean(
+            TA.hasUploadedResume &&
+              TA.hasUploadedResume(el.closest('[data-automation-id^="formField-"]') || document)
+          );
+        if (!hasFile) reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        continue;
+      }
+
+      if (tag === "select") {
+        const opt = el.options && el.options[el.selectedIndex];
+        const optText = opt ? norm(opt.textContent || "") : "";
+        if (!(el.value || "").trim() || PLACEHOLDER_VAL_RE.test(optText)) {
+          reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        }
+        continue;
+      }
+
+      if (
+        (el.getAttribute("role") || "").toLowerCase() === "spinbutton" ||
+        /datesection/i.test(el.getAttribute("data-automation-id") || "")
+      ) {
+        if (readDatePartNum(el) === null) {
+          reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        }
+        continue;
+      }
+
+      if (tag === "button" || (tag !== "input" && tag !== "textarea")) {
+        const shown = norm(el.innerText || el.value || "");
+        if (!shown || PLACEHOLDER_VAL_RE.test(shown)) {
+          reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+        }
+        continue;
+      }
+
+      if (!(el.value || "").trim()) {
+        reasons.push(`missing: ${fieldLabelForBlocker(el)}`);
+      }
+    }
+
+    const unique = [...new Set(reasons)].slice(0, 8);
+    return { ok: unique.length === 0, reasons: unique };
+  };
+
+  function isFinalOrSubmitPage() {
+    if (TA.detectStage) {
+      const st = TA.detectStage();
+      if (st.stage !== "form") return true;
+      if (st.step) {
+        if (FINAL_STEP_RE.test(st.step)) return true;
+        const m = st.step.match(/step\s+(\d+)\s+of\s+(\d+)/i);
+        if (m && parseInt(m[1], 10) >= parseInt(m[2], 10)) return true;
+      }
+    }
+    const headings = document.querySelectorAll(
+      'h1, h2, [data-automation-id="progressBarActiveStep"]'
+    );
+    for (const h of headings) {
+      if (inWidget(h) || !isVisible(h)) continue;
+      const t = norm(h.innerText || "");
+      if (/^(review(\s*(and|&)\s*submit)?|submit(\s+application)?|review\s+application)$/i.test(t)) {
+        return true;
+      }
+    }
+    // If a visible Submit button exists on this page, treat it as the final
+    // submission step and never auto-advance.
+    const buttons = document.querySelectorAll('button, input[type="submit"], [role="button"]');
+    for (const b of buttons) {
+      if (inWidget(b) || !isVisible(b)) continue;
+      const auto = (b.getAttribute("data-automation-id") || "").toLowerCase();
+      if (auto === "pagefootersubmitbutton") return true;
+      const lbl = labelText(b);
+      if (/^submit(\s+(my|your))?(\s+application)?$/i.test(lbl)) return true;
+      if (/\bsubmit(\s+(my|your))?\s+application\b/i.test(controlText(b))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Locate a safe intermediate-step Next / Save & Continue button.
+   * Returns `null` on any Review/Submit step or if the only candidate reads as
+   * Submit or is a native submitter of an application form.
+   */
+  TA.findNextButton = function findNextButton() {
+    if (isFinalOrSubmitPage()) return null;
+    const isValid = (b) => {
+      if (!b || inWidget(b) || !isVisible(b)) return false;
+      if (b.disabled || (b.getAttribute("aria-disabled") || "").toLowerCase() === "true") {
+        return false;
+      }
+      if (SUBMIT_WORDS_RE.test(controlText(b))) return false;
+      if (!NEXT_LABEL_RE.test(labelText(b))) return false;
+      if (isUnsafeSubmitControl(b)) return false;
+      return true;
+    };
+
+    const wd = document.querySelectorAll(
+      '[data-automation-id="pageFooterNextButton"], [data-automation-id="bottom-navigation-next-button"]'
+    );
+    for (const b of wd) {
+      if (isValid(b)) return b;
+    }
+
+    const candidates = document.querySelectorAll(
+      'button, [role="button"], input[type="button"], input[type="submit"], a'
+    );
+    for (const b of candidates) {
+      if (isValid(b)) return b;
+    }
+    return null;
+  };
+
   /** Outline a field so the user can see, at a glance, what was touched. */
   TA.mark = function mark(el, kind) {
     const target =

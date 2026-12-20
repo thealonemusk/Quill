@@ -4381,6 +4381,261 @@ async def run_replace_resume_and_texts() -> None:
         await browser.close()
 
 
+async def run_auto_next_page() -> None:
+    """
+    Auto next page option:
+      - OFF by default: clean fill never advances.
+      - ON: chains Step 1 -> Step 2 -> Step 3 (Review), auto-filling each step,
+        and NEVER clicks Submit (even when Submit uses pageFooterNextButton).
+      - Stops on unresolved required fields, pre-existing page errors, and
+        post-click validation errors (never loops).
+      - Refuses native <button type="submit">Continue</button> on single-page
+        application forms.
+    """
+    print("\nAuto next page — multi-step chain, error blockers, never submits")
+    from playwright.async_api import async_playwright
+
+    shadow = "document.getElementById('Quill-widget-host').shadowRoot"
+
+    def wire_mock_chrome(resolve_fn_js: str) -> str:
+        return f"""() => {{
+          window.__store = {{}};
+          window.__listeners = [];
+          window.chrome = {{
+            storage: {{
+              local: {{
+                get: (k, cb) => cb({{ [k]: window.__store[k] }}),
+                set: (obj) => Object.assign(window.__store, obj),
+              }},
+              onChanged: {{ addListener: () => {{}} }},
+            }},
+            runtime: {{
+              id: 'test-ext',
+              getURL: (p) => '',
+              onMessage: {{ addListener: (fn) => window.__listeners.push(fn) }},
+              sendMessage: (msg, cb) => {{
+                if (msg.type === 'ping') return cb({{ ok: true, data: {{ ready: true, has_resume: true, name: 'Ashutosh' }} }});
+                if (msg.type === 'resolve') return cb(({resolve_fn_js})(msg.payload));
+                return cb({{ ok: true, data: {{}} }});
+              }},
+            }},
+          }};
+          window.__TA = window.__TA || {{}};
+          window.__TA.autoNextDelayMs = 40;
+          window.__TA.autoNextPollMs = 40;
+          window.__TA.autoNextSettleMs = 40;
+          window.__TA.autoNextWaitMs = 1500;
+        }}"""
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        errors: list[str] = []
+
+        # ── Scenario 1: 3-step Workday wizard (Step 1 -> Step 2 -> Review/Submit) ──
+        page = await browser.new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        await page.set_content("""<!doctype html><body>
+          <div id="wizard"></div>
+          <script>
+            window.__step = 1;
+            window.__nextClicks = 0;
+            window.__submitted = false;
+            window.__saved = {};
+            function render() {
+              const root = document.getElementById('wizard');
+              if (window.__step === 1) {
+                root.innerHTML = `
+                  <div data-automation-id="progressBarActiveStep">Step 1 of 3 My Information</div>
+                  <h1>My Information</h1>
+                  <div data-automation-id="formField-firstName">
+                    <label for="f-first">First Name*</label>
+                    <input id="f-first" type="text" required />
+                  </div>
+                  <div data-automation-id="formField-email">
+                    <label for="f-email">Email Address*</label>
+                    <input id="f-email" type="email" required />
+                  </div>
+                  <button id="next-btn" type="submit" data-automation-id="pageFooterNextButton">Save and Continue</button>
+                `;
+                document.getElementById('next-btn').addEventListener('click', (e) => {
+                  e.preventDefault();
+                  window.__nextClicks += 1;
+                  window.__saved.first = document.getElementById('f-first').value;
+                  window.__saved.email = document.getElementById('f-email').value;
+                  window.__step = 2;
+                  setTimeout(render, 60);
+                });
+              } else if (window.__step === 2) {
+                root.innerHTML = `
+                  <div data-automation-id="progressBarActiveStep">Step 2 of 3 My Experience</div>
+                  <h1>My Experience</h1>
+                  <div data-automation-id="formField-city">
+                    <label for="f-city">City*</label>
+                    <input id="f-city" type="text" required />
+                  </div>
+                  <button id="next-btn" type="submit" data-automation-id="pageFooterNextButton">Save and Continue</button>
+                `;
+                document.getElementById('next-btn').addEventListener('click', (e) => {
+                  e.preventDefault();
+                  window.__nextClicks += 1;
+                  window.__saved.city = document.getElementById('f-city').value;
+                  window.__step = 3;
+                  setTimeout(render, 60);
+                });
+              } else {
+                // Deliberate trap: Submit rendered under pageFooterNextButton!
+                root.innerHTML = `
+                  <div data-automation-id="progressBarActiveStep">Step 3 of 3 Review</div>
+                  <h1>Review</h1>
+                  <p>Please review your application before submitting.</p>
+                  <button id="submit-btn" type="submit" data-automation-id="pageFooterNextButton">Submit</button>
+                `;
+                document.getElementById('submit-btn').addEventListener('click', (e) => {
+                  e.preventDefault();
+                  window.__submitted = true;
+                });
+              }
+            }
+            render();
+          </script>
+        </body>""")
+
+        resolve_js = """(payload) => {
+          const fills = [];
+          const unresolved = [];
+          for (const f of payload.fields) {
+            const lbl = (f.label || '').toLowerCase();
+            if (lbl.includes('first name')) fills.push({ idx: f.idx, selector: f.selector, action: 'text', value: 'Ashutosh', label: f.label, confidence: 'high' });
+            else if (lbl.includes('email')) fills.push({ idx: f.idx, selector: f.selector, action: 'text', value: 'ashutosh@example.com', label: f.label, confidence: 'high' });
+            else if (lbl.includes('city')) fills.push({ idx: f.idx, selector: f.selector, action: 'text', value: 'Noida', label: f.label, confidence: 'high' });
+            else if (f.required) unresolved.push(f.label);
+          }
+          return { ok: true, data: { fills, unresolved, sections_needed: {}, job_title: 'SWE', company: 'Acme', ats: 'workday', known_job: true, has_resume: true } };
+        }"""
+        await page.evaluate(wire_mock_chrome(resolve_js))
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await page.add_script_tag(path=str(EXT / "src" / name))
+        await page.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await page.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+
+        # Default OFF: filling Step 1 stays on Step 1.
+        default_checked = await page.evaluate(f"() => {shadow}.querySelector('[data-auto-next]').checked")
+        check("Auto next page defaults to OFF", default_checked, False)
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_function("() => document.getElementById('f-first').value === 'Ashutosh'", timeout=3000)
+        await page.wait_for_timeout(300)
+        check("OFF: stays on Step 1 after clean fill", await page.evaluate("() => window.__step"), 1)
+        check("OFF: Next button not clicked", await page.evaluate("() => window.__nextClicks"), 0)
+
+        # Turn ON: chains Step 1 -> Step 2 (auto-fills City) -> Step 3 (Review) and NEVER clicks Submit!
+        await page.evaluate(f"() => {shadow}.querySelector('[data-auto-next]').click()")
+        check("ON persisted to chrome.storage.local", await page.evaluate("() => window.__store.autoNextPage"), True)
+        await page.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await page.wait_for_function("() => window.__step === 3", timeout=5000)
+        await page.wait_for_timeout(350)
+        out = await page.evaluate(f"""() => ({{
+          step: window.__step,
+          clicks: window.__nextClicks,
+          submitted: window.__submitted,
+          saved: window.__saved,
+          msg: {shadow}.querySelector('[data-msg]').textContent,
+        }})""")
+        check("ON: advanced through Step 1 & Step 2 to Step 3 (Review)", out["step"], 3)
+        check("ON: filled Step 1 First Name", out["saved"].get("first"), "Ashutosh")
+        check("ON: auto-filled Step 2 City", out["saved"].get("city"), "Noida")
+        check("ON: NEVER clicked Submit on Review step", out["submitted"], False)
+        check("ON: tells user to review before submitting", "review" in out["msg"].lower(), True)
+
+        # ── Scenario 2: Stops on unresolved required question ──
+        p_todo = await browser.new_page()
+        p_todo.on("pageerror", lambda e: errors.append(str(e)))
+        await p_todo.set_content("""<!doctype html><body>
+          <div data-automation-id="progressBarActiveStep">Step 1 of 3 Application Questions</div>
+          <label for="q-first">First Name*</label><input id="q-first" type="text" required />
+          <label for="q-why">Why do you want to join Acme?*</label><textarea id="q-why" required></textarea>
+          <button id="next-btn" type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+          <script>
+            window.__nextClicked = false;
+            document.getElementById('next-btn').addEventListener('click', () => { window.__nextClicked = true; });
+          </script>
+        </body>""")
+        await p_todo.evaluate(wire_mock_chrome(resolve_js))
+        await p_todo.evaluate("() => { window.__store.autoNextPage = true; }")
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await p_todo.add_script_tag(path=str(EXT / "src" / name))
+        await p_todo.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await p_todo.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        await p_todo.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await p_todo.wait_for_function("() => document.getElementById('q-first').value === 'Ashutosh'", timeout=3000)
+        await p_todo.wait_for_timeout(350)
+        check("unresolved required question blocks auto-next", await p_todo.evaluate("() => window.__nextClicked"), False)
+
+        # ── Scenario 3: Stops on visible page error & post-click validation rejection (no loop) ──
+        p_err = await browser.new_page()
+        p_err.on("pageerror", lambda e: errors.append(str(e)))
+        await p_err.set_content("""<!doctype html><body>
+          <div data-automation-id="progressBarActiveStep">Step 1 of 3 My Information</div>
+          <label for="e-first">First Name*</label><input id="e-first" type="text" required />
+          <div id="err-box" role="alert" style="display:none"></div>
+          <button id="next-btn" type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+          <script>
+            window.__clicks = 0;
+            document.getElementById('next-btn').addEventListener('click', () => {
+              window.__clicks += 1;
+              const box = document.getElementById('err-box');
+              box.style.display = 'block';
+              box.textContent = 'Error: Please enter a valid postal code';
+            });
+          </script>
+        </body>""")
+        await p_err.evaluate(wire_mock_chrome(resolve_js))
+        await p_err.evaluate("() => { window.__store.autoNextPage = true; }")
+        for name in ("react-bridge.js", "scrape.js", "fill.js", "widget.js", "content.js"):
+            await p_err.add_script_tag(path=str(EXT / "src" / name))
+        await p_err.evaluate("() => window.__listeners.forEach((fn) => fn({ type: 'TA_SHOW' }, {}, () => {}))")
+        await p_err.wait_for_selector("#Quill-widget-host", state="attached", timeout=3000)
+        await p_err.evaluate(f"() => {shadow}.querySelector('[data-fill]').click()")
+        await p_err.wait_for_function("() => window.__clicks === 1", timeout=3000)
+        await p_err.wait_for_timeout(400)
+        err_out = await p_err.evaluate(f"""() => ({{
+          clicks: window.__clicks,
+          msg: {shadow}.querySelector('[data-msg]').textContent,
+        }})""")
+        check("post-click validation error stops without retrying", err_out["clicks"], 1)
+        check("post-click validation error surfaces portal error", "postal code" in err_out["msg"].lower(), True)
+
+        # ── Scenario 4: Native <button type="submit">Continue</button> on application form is REFUSED ──
+        p_sub = await browser.new_page()
+        p_sub.on("pageerror", lambda e: errors.append(str(e)))
+        await p_sub.set_content("""<!doctype html><body>
+          <form onsubmit="window.__formSubmitted = true; return false;">
+            <label for="s-email">Email</label>
+            <input id="s-email" type="email" value="a@b.com" required />
+            <button type="submit">Continue</button>
+          </form>
+        </body>""")
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_sub.add_script_tag(path=str(EXT / "src" / name))
+        found_unsafe = await p_sub.evaluate("() => window.__TA.findNextButton() !== null")
+        check("native submitter 'Continue' on email form refused", found_unsafe, False)
+
+        # ── Scenario 5: Visible pre-existing error blocks before clicking Next ──
+        p_pre = await browser.new_page()
+        p_pre.on("pageerror", lambda e: errors.append(str(e)))
+        await p_pre.set_content("""<!doctype html><body>
+          <label for="p-first">First Name*</label><input id="p-first" type="text" value="Ashutosh" required />
+          <div data-automation-id="errorMessage">Invalid phone number</div>
+          <button type="button" data-automation-id="pageFooterNextButton">Save and Continue</button>
+        </body>""")
+        for name in ("react-bridge.js", "scrape.js", "fill.js"):
+            await p_pre.add_script_tag(path=str(EXT / "src" / name))
+        blockers = await p_pre.evaluate("() => window.__TA.pageBlockers()")
+        check("pre-existing errorMessage detected as blocker", blockers["ok"], False)
+
+        check("no page errors", errors, [])
+        await browser.close()
+
+
 async def main() -> None:
     install_test_db()
     await run_unit()
@@ -4409,6 +4664,7 @@ async def main() -> None:
     await run_workday_skills_bugfixes()
     await run_stop_filling()
     await run_replace_resume_and_texts()
+    await run_auto_next_page()
     if "--integration" in sys.argv:
         await run_real_extension_worlds()
         await run_integration()

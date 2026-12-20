@@ -18,7 +18,15 @@
     pending: null,     // aggregation across frames, top frame only
     widgetShown: false,
     dismissed: false,  // the user closed the panel; only an explicit Show reopens it
+    autoNext: false,   // persisted user toggle ("autoNextPage" in chrome.storage.local)
+    autoChain: null,   // active multi-step auto-advance session
+    advancing: false,  // currently waiting to click Next / waiting for next step
+    storageWired: false,
   };
+
+  const AUTO_NEXT_STORAGE_KEY = "autoNextPage";
+  const AUTO_CHAIN_SESSION_KEY = "Quill:autoChain";
+  const MAX_CHAIN_STEPS = 10;
 
   // `message()` renders HTML, and labels scraped off the page, frame reports
   // and backend errors are not ours. Everything of theirs goes through this.
@@ -195,6 +203,7 @@
 
     const first = wasStopped ? null : TA.markTodo(data.unresolved, fields, elements);
     if (first && isTop) first.scrollIntoView({ block: "center", behavior: "smooth" });
+    const blockers = wasStopped || !TA.pageBlockers ? [] : TA.pageBlockers().reasons;
 
     return {
       scraped: fields.length,
@@ -203,6 +212,7 @@
       failed: failed.length,
       failedLabels: failed.map((f) => f.label || f.key || "unnamed field").slice(0, 6),
       unresolved: data.unresolved,
+      blockers,
       job_title: data.job_title,
       company: data.company,
       ats: data.ats,
@@ -220,13 +230,14 @@
   function blankTotals() {
     return {
       scraped: 0, filled: 0, low: 0, failed: 0, frames: 0,
-      unresolved: [], job_title: "", company: "", ats: "",
+      unresolved: [], blockers: [], job_title: "", company: "", ats: "",
       known_job: false, missingResume: false, resume: "", error: "", httpStatus: 0,
       stage: null, contextLost: false,
       failedLabels: [],
       busyFrames: 0,   // frames that were still filling from an earlier run
       unreported: 0,   // frames that said "starting" and never reported
       stopped: false,
+      isSection: false,
     };
   }
 
@@ -242,6 +253,7 @@
     totals.frames += 1;
     if (r.stopped) totals.stopped = true;
     if (r.unresolved && r.unresolved.length) totals.unresolved.push(...r.unresolved);
+    if (r.blockers && r.blockers.length) totals.blockers.push(...r.blockers);
     if (r.failedLabels && r.failedLabels.length) totals.failedLabels.push(...r.failedLabels);
     if (!totals.job_title && r.job_title) totals.job_title = r.job_title;
     if (!totals.company && r.company) totals.company = r.company;
@@ -349,11 +361,302 @@
         "and were not filled again."
       );
     }
+    if (maybeAutoAdvance(totals, notes)) return;
     TA.widget.message(notes.join(" "), totals.unreported || totals.busyFrames ? "err" : "info");
+  }
+
+  // ── Auto next page (multi-step chain; never submits) ───────────────────────
+
+  function saveChainSession(chain) {
+    try {
+      sessionStorage.setItem(
+        AUTO_CHAIN_SESSION_KEY,
+        JSON.stringify({ at: Date.now(), stepsTaken: chain.stepsTaken, maxSteps: chain.maxSteps })
+      );
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  function clearChainSession() {
+    try { sessionStorage.removeItem(AUTO_CHAIN_SESSION_KEY); } catch (e) { /* ignore */ }
+  }
+
+  function consumeChainSession() {
+    try {
+      const raw = sessionStorage.getItem(AUTO_CHAIN_SESSION_KEY);
+      if (!raw) return null;
+      sessionStorage.removeItem(AUTO_CHAIN_SESSION_KEY);
+      const data = JSON.parse(raw);
+      if (!data || Date.now() - (data.at || 0) > 30000) return null;
+      if ((data.stepsTaken || 0) >= (data.maxSteps || MAX_CHAIN_STEPS)) return null;
+      return { stepsTaken: data.stepsTaken || 0, maxSteps: data.maxSteps || MAX_CHAIN_STEPS, stopped: false };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function cancelAutoChain(msg) {
+    if (state.autoChain) state.autoChain.stopped = true;
+    state.autoChain = null;
+    clearChainSession();
+    if (state.advancing) {
+      state.advancing = false;
+      state.busy = false;
+      TA.widget.setBusy(false);
+      if (msg) TA.widget.message(msg, "info");
+    }
+  }
+
+  function saveAutoNext(on) {
+    state.autoNext = !!on;
+    TA.widget.setAutoNext(state.autoNext);
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.set({ [AUTO_NEXT_STORAGE_KEY]: state.autoNext });
+      }
+    } catch (e) { /* storage unavailable */ }
+    if (!state.autoNext) cancelAutoChain("Auto next page turned off.");
+  }
+
+  function loadAutoNext(onLoaded) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.get(AUTO_NEXT_STORAGE_KEY, (res) => {
+          state.autoNext = Boolean(res && res[AUTO_NEXT_STORAGE_KEY]);
+          TA.widget.setAutoNext(state.autoNext);
+          if (onLoaded) onLoaded(state.autoNext);
+        });
+        if (!state.storageWired && chrome.storage.onChanged) {
+          state.storageWired = true;
+          chrome.storage.onChanged.addListener((changes, area) => {
+            if (area !== "local" || !changes[AUTO_NEXT_STORAGE_KEY]) return;
+            state.autoNext = Boolean(changes[AUTO_NEXT_STORAGE_KEY].newValue);
+            TA.widget.setAutoNext(state.autoNext);
+            if (!state.autoNext) cancelAutoChain();
+          });
+        }
+        return;
+      }
+    } catch (e) { /* fall through */ }
+    TA.widget.setAutoNext(state.autoNext);
+    if (onLoaded) onLoaded(state.autoNext);
+  }
+
+  function pageSignature() {
+    const st = TA.detectStage ? TA.detectStage() : { stage: "form", step: "" };
+    const heads = [...document.querySelectorAll("h1, h2")]
+      .filter((h) => !h.closest("#Quill-widget-host"))
+      .slice(0, 3)
+      .map((h) => (h.innerText || "").replace(/\s+/g, " ").trim().toLowerCase())
+      .filter(Boolean)
+      .join("|");
+    const scraped = TA.scrape ? TA.scrape(null).fields : [];
+    const fieldSig = scraped
+      .slice(0, 12)
+      .map((f) => `${f.automation || ""}:${f.label || f.name || f.id || ""}`)
+      .join("|");
+    return `${location.href}##${st.stage}##${st.step || ""}##${heads}##${fieldSig}`;
+  }
+
+  function isPageLoading() {
+    const spinners = document.querySelectorAll(
+      '[data-automation-id="applyFlowLoadingPage"], [data-automation-id="loadingIndicator"], [aria-busy="true"]'
+    );
+    for (const s of spinners) {
+      if (s.closest("#Quill-widget-host")) continue;
+      const style = window.getComputedStyle(s);
+      if (style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0") {
+        const r = s.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  function sleepMs(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function maybeAutoAdvance(totals, notes) {
+    const chain = state.autoChain;
+    if (!isTop || !state.autoNext || !chain || chain.stopped || totals.isSection) {
+      state.autoChain = null;
+      clearChainSession();
+      return false;
+    }
+    if (
+      totals.stopped ||
+      totals.error ||
+      totals.contextLost ||
+      totals.scraped === 0 ||
+      totals.failed > 0 ||
+      totals.unresolved.length > 0 ||
+      totals.missingResume ||
+      totals.unreported > 0 ||
+      totals.busyFrames > 0
+    ) {
+      state.autoChain = null;
+      clearChainSession();
+      return false;
+    }
+
+    const domBlockers = TA.pageBlockers ? TA.pageBlockers().reasons : [];
+    const blockers = [...new Set([...(totals.blockers || []), ...domBlockers])];
+    if (blockers.length) {
+      state.autoChain = null;
+      clearChainSession();
+      notes.push(`Auto-next paused: <b>${esc(blockers[0])}</b>.`);
+      return false;
+    }
+
+    if (chain.stepsTaken >= chain.maxSteps) {
+      state.autoChain = null;
+      clearChainSession();
+      notes.push(`Auto-next stopped after ${chain.maxSteps} steps — review this page.`);
+      return false;
+    }
+
+    const nextBtn = TA.findNextButton ? TA.findNextButton() : null;
+    if (!nextBtn) {
+      const tookSteps = chain.stepsTaken > 0;
+      state.autoChain = null;
+      clearChainSession();
+      if (tookSteps) {
+        notes.push("Reached the final review step — check everything before you submit.");
+      }
+      return false;
+    }
+
+    advanceAndContinue(chain);
+    return true;
+  }
+
+  async function advanceAndContinue(chain) {
+    state.busy = true;
+    state.advancing = true;
+    TA.widget.setBusy(true, "Advancing…", true);
+    TA.widget.message("All filled with no errors — moving to the next page…", "info");
+
+    const delayMs = TA.autoNextDelayMs != null ? TA.autoNextDelayMs : 450;
+    await sleepMs(delayMs);
+    if (chain.stopped || !state.autoNext) {
+      cancelAutoChain("Stopped auto-advance.");
+      return;
+    }
+
+    const liveBlockers = TA.pageBlockers ? TA.pageBlockers().reasons : [];
+    if (liveBlockers.length) {
+      state.autoChain = null;
+      state.advancing = false;
+      state.busy = false;
+      clearChainSession();
+      TA.widget.setBusy(false);
+      TA.widget.message(`Auto-next paused: <b>${esc(liveBlockers[0])}</b>.`, "err");
+      return;
+    }
+
+    const btn = TA.findNextButton ? TA.findNextButton() : null;
+    if (!btn) {
+      state.autoChain = null;
+      state.advancing = false;
+      state.busy = false;
+      clearChainSession();
+      TA.widget.setBusy(false);
+      TA.widget.message("Reached the final review step — check everything before you submit.", "info");
+      return;
+    }
+
+    const beforeSig = pageSignature();
+    chain.stepsTaken += 1;
+    saveChainSession(chain);
+    try { btn.scrollIntoView({ block: "center" }); } catch (e) { /* ignore */ }
+    btn.click();
+
+    const pollMs = TA.autoNextPollMs != null ? TA.autoNextPollMs : 250;
+    const waitMs = TA.autoNextWaitMs != null ? TA.autoNextWaitMs : 15000;
+    const settleMs = TA.autoNextSettleMs != null ? TA.autoNextSettleMs : 350;
+    const deadline = Date.now() + waitMs;
+
+    while (Date.now() < deadline) {
+      await sleepMs(pollMs);
+      if (chain.stopped || !state.autoNext) {
+        cancelAutoChain("Stopped auto-advance.");
+        return;
+      }
+      if (isPageLoading()) continue;
+
+      const curSig = pageSignature();
+      if (curSig === beforeSig) {
+        const afterBlockers = TA.pageBlockers ? TA.pageBlockers().reasons : [];
+        if (afterBlockers.length) {
+          state.autoChain = null;
+          state.advancing = false;
+          state.busy = false;
+          clearChainSession();
+          TA.widget.setBusy(false);
+          TA.widget.message(
+            `Could not advance — fix this on the page: <b>${esc(afterBlockers[0])}</b>.`,
+            "err"
+          );
+          return;
+        }
+        continue;
+      }
+
+      // Page transitioned in-place (SPA wizard). Wait briefly for its DOM to settle.
+      await sleepMs(settleMs);
+      if (chain.stopped || !state.autoNext) {
+        cancelAutoChain("Stopped auto-advance.");
+        return;
+      }
+      if (isPageLoading()) continue;
+
+      clearChainSession();
+      state.advancing = false;
+      state.busy = false;
+      state.stageKey = null;
+      refreshStage();
+
+      const st = TA.detectStage ? TA.detectStage() : { stage: "form", step: "" };
+      if (st.stage !== "form") {
+        state.autoChain = null;
+        TA.widget.setBusy(false);
+        TA.widget.setStage(st, { onAction: clickThrough });
+        TA.widget.message(st.message, "info");
+        return;
+      }
+
+      const hasInputs =
+        (TA.scrape && TA.scrape(null).fields.length > 0) ||
+        Boolean(TA.hasExpandableSections && TA.hasExpandableSections()) ||
+        Boolean(TA.hasUploadedResume && TA.hasUploadedResume(document));
+      if (!hasInputs) {
+        state.autoChain = null;
+        TA.widget.setBusy(false);
+        TA.widget.message("Reached the final review step — check your answers before you submit.", "info");
+        return;
+      }
+
+      runAll({ overwrite: false, _chain: chain });
+      return;
+    }
+
+    clearChainSession();
+    state.autoChain = null;
+    state.advancing = false;
+    state.busy = false;
+    TA.widget.setBusy(false);
+    TA.widget.message("Page did not advance — check this step and continue manually.", "info");
   }
 
   async function runAll(opts) {
     if (state.busy) return;
+    if (state.autoNext) {
+      state.autoChain =
+        (opts && opts._chain) || { stepsTaken: 0, maxSteps: MAX_CHAIN_STEPS, stopped: false };
+    } else {
+      state.autoChain = null;
+      clearChainSession();
+    }
     state.busy = true;
     TA.widget.setBusy(true, "Filling…");
     TA.widget.message("");
@@ -473,6 +776,8 @@
   }
 
   async function fillSection(section) {
+    state.autoChain = null;
+    clearChainSession();
     state.busy = true;
     TA.widget.setBusy(true, "Filling section…");
     TA.widget.message("");
@@ -483,6 +788,7 @@
       result = { ...EMPTY_REPORT, error: String(e && e.message ? e.message : e) };
     }
     const totals = merge(blankTotals(), result);
+    totals.isSection = true;
     finish(totals);
   }
 
@@ -502,7 +808,7 @@
 
     const runId = newRunId();
     const pending = {
-      runId, totals: blankTotals(), expected: 0, reported: 0, ownDone: true, timer: null, cap: null,
+      runId, totals: { ...blankTotals(), isSection: true }, expected: 0, reported: 0, ownDone: true, timer: null, cap: null,
     };
     state.pending = pending;
     const done = () => {
@@ -765,6 +1071,12 @@
   }
 
   function stopFilling() {
+    if (state.advancing) {
+      cancelAutoChain("Stopped auto-advance.");
+      return;
+    }
+    if (state.autoChain) state.autoChain.stopped = true;
+    clearChainSession();
     if (!state.busy) return;
     if (TA.cancelFill) TA.cancelFill();
     if (TA.widget && TA.widget.setStopping) TA.widget.setStopping();
@@ -842,10 +1154,12 @@
       onRefill: () => runAll({ overwrite: true }),
       onApplied: markApplied,
       onTailor: tailorResume,
+      onAutoNextChange: saveAutoNext,
       onTodoClick: focusTodo,
       onAction: clickThrough,
       onClose: () => {
         state.dismissed = true;
+        cancelAutoChain();
       },
     });
     state.widgetShown = true;
@@ -855,6 +1169,18 @@
     // Show the gate before the user even presses Autofill.
     state.stageKey = null;
     refreshStage();
+    loadAutoNext((enabled) => {
+      if (!enabled) return;
+      const resumed = consumeChainSession();
+      if (!resumed || state.busy) return;
+      const st = TA.detectStage ? TA.detectStage() : { stage: "form", step: "" };
+      if (st.stage !== "form") return;
+      const hasInputs =
+        (TA.scrape && TA.scrape(null).fields.length > 0) ||
+        Boolean(TA.hasExpandableSections && TA.hasExpandableSections()) ||
+        Boolean(TA.hasUploadedResume && TA.hasUploadedResume(document));
+      if (hasInputs) runAll({ overwrite: false, _chain: resumed });
+    });
     send({ type: "ping" }).then((reply) => {
       if (reply.ok) {
         TA.widget.setBackend(true, `Profile: ${reply.data.name || "unnamed"}`);

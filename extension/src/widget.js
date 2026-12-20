@@ -100,6 +100,30 @@
     .row { display: flex; gap: 6px; }
     .row .btn { flex: 1; }
 
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; border-radius: 10px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      cursor: pointer; user-select: none; font-size: 12px; color: var(--text-secondary);
+    }
+    .toggle-row:hover { color: var(--text-primary); }
+    .toggle-row input { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }
+    .toggle-track {
+      position: relative; width: 30px; height: 17px; border-radius: 999px; flex: none;
+      background: var(--surface-3); border: 1px solid var(--border);
+      transition: background .15s ease, border-color .15s ease;
+    }
+    .toggle-thumb {
+      position: absolute; top: 1px; left: 1px; width: 13px; height: 13px; border-radius: 50%;
+      background: var(--text-primary); transition: transform .15s ease;
+    }
+    .toggle-row input:checked + .toggle-track {
+      background: var(--accent); border-color: var(--accent);
+    }
+    .toggle-row input:checked + .toggle-track .toggle-thumb {
+      transform: translateX(13px); background: var(--on-signal);
+    }
+
     .stats { display: flex; gap: 6px; }
     .stat {
       flex: 1; text-align: center; padding: 8px 4px;
@@ -164,6 +188,11 @@
         <button class="btn danger" data-stop hidden>Stop filling</button>
         <button class="btn ghost" data-fill-section title="Fill only one part of this form">Fill a section</button>
         <button class="btn ghost" data-tailor title="Tailor your resume to this job's description. Select the description first if it isn't found.">Tailor resume</button>
+        <label class="toggle-row" title="After a clean autofill (no errors or missing required fields), click Next / Save &amp; Continue and keep filling the next step. Never clicks Submit.">
+          <span class="toggle-label">Auto next page</span>
+          <input type="checkbox" data-auto-next />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        </label>
         <div class="actions" data-actions-gate hidden></div>
         <div data-results hidden>
           <div class="stats">
@@ -254,6 +283,7 @@
       stop: q("[data-stop]"),
       fillSection: q("[data-fill-section]"),
       tailor: q("[data-tailor]"),
+      autoNext: q("[data-auto-next]"),
       gate: q("[data-actions-gate]"),
       step: q("[data-step]"),
       results: q("[data-results]"),
@@ -358,6 +388,9 @@
       if (handlers.onTailor) {
         el.tailor.addEventListener("click", handlers.onTailor);
       }
+      if (handlers.onAutoNextChange && el.autoNext) {
+        el.autoNext.addEventListener("change", () => handlers.onAutoNextChange(!!el.autoNext.checked));
+      }
       el.refill.addEventListener("click", handlers.onRefill);
       el.applied.addEventListener("click", handlers.onApplied);
       this.onTodoClick = handlers.onTodoClick;
@@ -375,6 +408,11 @@
       if (!host || !el.tailor) return;
       el.tailor.disabled = !!on;
       el.tailor.textContent = label || (on ? "Tailoring…" : "Tailor resume");
+    },
+
+    setAutoNext(on) {
+      if (!host || !el.autoNext) return;
+      el.autoNext.checked = !!on;
     },
 
     setBackend(up, detail) {
